@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 #
 # EasyCGTree - a pipeline for prokaryotic phylogenomic analysis based on core gene sets
-# Version 5.0 by Dao-Feng Zhang
+# Version 5.1 by Dao-Feng Zhang
 #
 # Only core Perl modules are used, so no extra installation is needed.
 # The same script runs on Linux, macOS and Windows: the programs in 'bin' are called
@@ -17,12 +17,15 @@ use File::Spec;
 use Cwd qw(abs_path);
 use FindBin qw($RealBin);
 use Digest::MD5;
+use POSIX ();
 
 $| = 1;    # flush output immediately (progress lines use "\r")
 
-my $VERSION = "5.0";
-my $UPDATE  = "2026-10-07";
+my $VERSION = "5.1";
+my $UPDATE  = "2026-12-14";
 my $DRY_RUN = 0;
+my %RUNNING;    # programs running in parallel: pid => job (see sub runJobs)
+my @FAILED;     # jobs that failed and were skipped: [step, name, reason] (summarized at the end)
 
 my $START_TIME = time;
 my ($sec,$min,$hour,$mday,$mon,$year) = localtime($START_TIME);
@@ -105,7 +108,21 @@ Optional Options:
 	Standard for trimming alignments used by trimAl. [default: strict]
 	'nogaps' removes every column that contains a gap ('nogap' is accepted, too).
 -thread <Int>
-	Number of threads to be used by HMMER, MUSCLE, FastTree, IQ-TREE and ASTRAL. [default: 4]
+	Total number of threads (CPU cores) to be used by Prodigal, HMMER, MUSCLE, trimAl, FastTree, IQ-TREE and ASTRAL. [default: 4]
+	The threads are shared equally among the parallel jobs (see '-jobs').
+-jobs <Int or 'auto'>
+	Number of programs run at the same time (parallel jobs) in the steps that process many independent files:
+	CDS prediction (one job per genome), HMM search (one job per proteome), alignment and trimming (one job
+	per gene) and gene trees (-tree st/cs, one job per gene). [default: auto]
+	A number from 1 to '-thread' is used for all these steps. 'auto' (or another value): CDS prediction, one
+	job per thread (Prodigal uses one thread and little memory); the other steps, half of '-thread' (rounded
+	down, at least 1), but not more than (memory available when the run starts)/2 GB, so that each job has at
+	least 2 GB of memory. The threads are shared equally among the jobs.
+	A job that runs out of memory is run again after the other jobs of the step, with fewer jobs at the same time
+	(half as many, then one at a time), so that it has more memory.
+	If a job fails (e.g. a genome too short for Prodigal), it is skipped and the other jobs continue; the reason is
+	written to the log file, and a warning is given at the end of the run. If more than 20% of the jobs of a step
+	fail, the run stops at that step.
 
 
 );
@@ -127,7 +144,7 @@ my $cds_nucl = "no";
 ##########################################
 
 my %opt=qw();
-GetOptions(\%opt,"input:s","task:s","tree:s","tree_app:s","hmm:s","trim:s","thread:i","evalue:f","gene_cutoff:f", "seq:s", "genome_cutoff:f","help!", "options_json!","keep_CDS_nucl!","dry_run!","outdir:s") or die "@usage\n\n\nERROR: Unrecognized option (see above).\n\n";
+GetOptions(\%opt,"input:s","task:s","tree:s","tree_app:s","hmm:s","trim:s","thread:i","jobs:s","evalue:f","gene_cutoff:f", "seq:s", "genome_cutoff:f","help!", "options_json!","keep_CDS_nucl!","dry_run!","outdir:s") or die "@usage\n\n\nERROR: Unrecognized option (see above).\n\n";
 
 if ($opt{"options_json"}) {
 	&printOptionsJson();
@@ -319,6 +336,42 @@ my @notes;    # remarks printed with the starting information
 		$thread = $ncpu;
 	}
 }
+# Number of programs run at the same time (see sub jobPlan): for CDS prediction one per thread; for the other
+# steps half of the threads (rounded down, at least 1), but not more than one job per 2 GB of the memory
+# available when the run starts.
+# '-jobs <number>' (1 to the number of threads) is used for all these steps instead.
+my $jobs = int($thread / 2);
+$jobs = 1 if $jobs < 1;
+my $predJobs = $thread;
+my $jobsArg = "auto";
+{
+	my ($memGB, $how) = &availableMemoryGB();
+	my $uj = exists($opt{"jobs"}) && defined $opt{"jobs"} ? $opt{"jobs"} : "auto";
+	$uj =~ s/^\s+|\s+$//g;
+	if ($uj ne "" && lc($uj) ne "auto") {
+		if ($uj =~ /^\d+$/ && $uj >= 1 && $uj <= $thread) {
+			($jobs, $predJobs, $jobsArg) = ($uj + 0, $uj + 0, $uj + 0);
+			my $txt = "Parallel jobs: $jobs in all steps (-jobs $jobs)";
+			$txt .= sprintf(".\nWARNING: %d jobs at the same time may need more than the %s memory of this computer (%.1f GB; about 2 GB per job is recommended). Jobs that run out of memory are run again with fewer jobs at the same time", $jobs, $how, $memGB)
+				if $memGB && $jobs * 2 > $memGB && $jobs > 1;
+			push @notes, "$txt.";
+		} else {
+			push @notes, "WARNING: '-jobs $uj' is not a number from 1 to the number of threads ($thread); 'auto' is used.";
+		}
+	}
+	if ($jobsArg eq "auto") {
+	my $txt = "Parallel jobs (auto): CDS prediction $thread (one per thread); other steps ";
+	if ($memGB) {
+		my $jm = int($memGB / 2);
+		$jm = 1 if $jm < 1;
+		$txt .= sprintf("%d (half of %d threads: %d; %s memory %.1f GB / 2 GB per job: %d)", ($jm < $jobs ? $jm : $jobs), $thread, $jobs, $how, $memGB, $jm);
+		$jobs = $jm if $jm < $jobs;
+	} else {
+		$txt .= "$jobs (half of $thread threads; the memory of this computer could not be determined, so it is not taken into account)";
+	}
+	push @notes, "$txt.";
+	}
+}
 
 if (exists($opt{"seq"})) {
 	my $seqt=$opt{"seq"};
@@ -382,11 +435,11 @@ $SIG{__DIE__} = sub { print LOG "\nERROR: $_[0]" if defined fileno(LOG); };
 my $order;
 my @nouseop;
 my %taskOptions = (
-	"predict"    => [ [qw(seq keep_CDS_nucl)],                  [qw(hmm thread evalue tree tree_app gene_cutoff genome_cutoff trim)] ],
-	"hmmsearch"  => [ [qw(hmm thread evalue seq keep_CDS_nucl)], [qw(tree tree_app gene_cutoff genome_cutoff trim)] ],
-	"refine"     => [ [qw(gene_cutoff genome_cutoff evalue tree)], [qw(thread tree_app trim seq keep_CDS_nucl)] ],
-	"alignment"  => [ [qw(thread trim seq)],                     [qw(evalue tree tree_app gene_cutoff genome_cutoff keep_CDS_nucl)] ],
-	"tree_infer" => [ [qw(thread tree tree_app)],                [qw(evalue gene_cutoff genome_cutoff trim seq keep_CDS_nucl)] ],
+	"predict"    => [ [qw(seq keep_CDS_nucl thread jobs)],          [qw(hmm evalue tree tree_app gene_cutoff genome_cutoff trim)] ],
+	"hmmsearch"  => [ [qw(hmm thread jobs evalue seq keep_CDS_nucl)], [qw(tree tree_app gene_cutoff genome_cutoff trim)] ],
+	"refine"     => [ [qw(gene_cutoff genome_cutoff evalue tree)],    [qw(thread jobs tree_app trim seq keep_CDS_nucl)] ],
+	"alignment"  => [ [qw(thread jobs trim seq)],                     [qw(evalue tree tree_app gene_cutoff genome_cutoff keep_CDS_nucl)] ],
+	"tree_infer" => [ [qw(thread jobs tree tree_app)],                [qw(evalue gene_cutoff genome_cutoff trim seq keep_CDS_nucl)] ],
 );
 if ($task eq "all") {
 	$order= "The user ordered a complete analysis (-task all) of the pipeline!\n\n";
@@ -432,7 +485,7 @@ if ($treesig) {
 &msg("\n\n############### Starting Information ###############\n\n");
 &msg("====== EasyCGTree ======\n	Version $VERSION\nby Dao-Feng Zhang\n\n");
 &msg("#########################\n\nOptions: \n");
-&msg("-input $inputDir\n-task $task\n-tree $tree_type\n-tree_app $tree_app\n-trim $trim\n-hmm $hmm\n-thread $thread\n-evalue $evalue\n-gene_cutoff $geneCutoff\n-genome_cutoff $genomeCutoff\n-seq $seq_type\n");
+&msg("-input $inputDir\n-task $task\n-tree $tree_type\n-tree_app $tree_app\n-trim $trim\n-hmm $hmm\n-thread $thread\n-jobs $jobsArg\n-evalue $evalue\n-gene_cutoff $geneCutoff\n-genome_cutoff $genomeCutoff\n-seq $seq_type\n");
 &msg("-keep_CDS_nucl\n") if $cds_nucl eq "yes" && $seq_type ne "nucl";
 &msg("\nOutput directory: $outDir\nWorking directory: $TEMdir\n");
 foreach my $nn (@notes) {
@@ -476,8 +529,7 @@ if ($doPredict) {
 	$prodigal = &tool("prodigal") if grep { $_->{"type"} eq "nucl" } @$units;
 	my $genomeNum0=0;
 	my %typeCount;
-	open (TYP, ">", $TYPEFILE) or die "Step 0: Can't open '$TYPEFILE': $!\n";
-	print TYP "Genome\tInput_type\tProtein_seq\tCDS_DNA_seq\tSource_files\tIgnored_files\n";
+	my @predJobs;
 	foreach my $unit (@$units) {
 		$genomeNum0++;
 		my $rat= &givePercentage($genomeNum0,$fn1);
@@ -486,17 +538,30 @@ if ($doPredict) {
 		my @src  = map { "$inputDir/$_" } @{ $unit->{"source"} };
 		my $faa = "$TEMdir/TEM0_CDS/$onam.faa";
 		my $fnn = "$TEMdir/TEM0_CDS/$onam.fnn";
+		$typeCount{$type}++;
 		if ($type eq "nucl") {
-			print ("\r","Predicting coding sequences (CDS) from '$src[0]': $genomeNum0/$fn1 ($rat).  ");
-			# A normalized copy (upper case, no '\r') is given to Prodigal.
-			my $tem = "$TEMdir/tem_genome.fna";
-			&copyFastaUpper($src[0], $tem);
-			my @cmd0 = ($prodigal, "-i", $tem, "-o", "$TEMdir/tem.geneinfo", "-m", "-q", "-a", $faa);
+			# Prodigal is run below for several genomes at the same time (sub runJobs).
+			# A normalized copy (upper case, no '\r') of each genome is given to Prodigal.
+			my $tem  = "$TEMdir/TEM0_CDS/$onam.tem_genome.fna";
+			my $info = "$TEMdir/TEM0_CDS/$onam.tem_geneinfo";
+			my @cmd0 = ($prodigal, "-i", $tem, "-o", $info, "-m", "-q", "-a", $faa);
 			push @cmd0, ("-d", $fnn) if $cds_nucl eq "yes";
-			my $rc = &runCmd(@cmd0);
-			unless ($rc == 0 && -s $faa) {
-				&fail("Step 0: Prodigal failed to predict CDS from '$src[0]' (exit code $rc).\nPlease make sure that 'prodigal$EXE' is present in '$BIN_DIR', and that the file is a complete genome\n(Prodigal needs at least 20,000 bp of sequence in its normal mode).");
-			}
+			push @predJobs, {
+				"name" => $onam,
+				"cmd"  => \@cmd0,
+				"log"  => "$TEMdir/TEM0_CDS/$onam.prodigal.log",
+				"pre"  => sub { &copyFastaUpper($src[0], $tem); },
+				"post" => sub {
+					my ($job, $rc) = @_;
+					unlink $tem, $info;
+					if ($rc == 0 && -s $faa) {
+						unlink $job->{"log"};
+						return;
+					}
+					unlink $faa, $fnn;
+					return "Prodigal failed to predict CDS from '$src[0]' (exit code $rc). Is it a complete genome? (Prodigal needs at least 20,000 bp of sequence in its normal mode)".&logTail($job->{"log"});
+				},
+			};
 		} elsif ($type eq "prot") {
 			print ("\r","Preparing from '$src[0]': $genomeNum0/$fn1 ($rat).  ");
 			&copyFastaUpper($src[0], $faa);
@@ -509,14 +574,29 @@ if ($doPredict) {
 			my ($n, $total) = &ncbiTranslate($src[0], $faa, $fnn);
 			$unit->{"info"} = "$n of $total CDS translated";
 		}
-		$typeCount{$type}++;
-		print TYP join("\t", $onam, $type, "$onam.faa", (-s $fnn ? "$onam.fnn" : "-"),
+	}
+	print "\n" if @predJobs < $fn1;
+	if (@predJobs) {
+		# Prodigal uses one thread and little memory, so one job per thread.
+		my ($nj) = &jobPlan(scalar(@predJobs), $predJobs);
+		&msg("Predicting coding sequences (CDS) of ".scalar(@predJobs)." genomes with Prodigal ($nj at a time):\n");
+		my %pf = map { $_->{"name"} => 1 } &runJobs("Step 0", "	Prodigal", \@predJobs, $nj);
+		$_->{"failed"} = 1 foreach grep { $pf{$_->{"name"}} } @$units;
+	}
+	my @predFailed = map { $_->{"name"} } grep { $_->{"failed"} } @$units;
+	if ($fn1 - @predFailed < 4) {
+		&fail("Step 0: only ".($fn1 - @predFailed)." of $fn1 genomes are left after the CDS prediction (".scalar(@predFailed)." failed), so no tree can be inferred.");
+	}
+	open (TYP, ">", $TYPEFILE) or die "Step 0: Can't open '$TYPEFILE': $!\n";
+	print TYP "Genome\tInput_type\tProtein_seq\tCDS_DNA_seq\tSource_files\tIgnored_files\n";
+	foreach my $unit (@$units) {
+		my $onam = $unit->{"name"};
+		print TYP join("\t", $onam, $unit->{"type"}, ($unit->{"failed"} ? "FAILED" : "$onam.faa"), (-s "$TEMdir/TEM0_CDS/$onam.fnn" ? "$onam.fnn" : "-"),
 			join(",", @{ $unit->{"source"} }), (@{ $unit->{"ignored"} } ? join(",", @{ $unit->{"ignored"} }) : "-")), "\n";
 	}
 	close TYP;
-	unlink "$TEMdir/tem_genome.fna", "$TEMdir/tem.geneinfo";
-	&msg("\nStep 0: $fn1 genomes were prepared in '$TEMdir/TEM0_CDS':\n");
-	&msg("        $typeCount{'nucl'} genomes were provided as DNA sequences, and their CDS have been predicted by Prodigal.\n") if $typeCount{"nucl"};
+	&msg("\nStep 0: ".($fn1 - @predFailed)." genomes were prepared in '$TEMdir/TEM0_CDS':\n");
+	&msg("        $typeCount{'nucl'} genomes were provided as DNA sequences, and their CDS have been predicted by Prodigal".(@predFailed ? " (failed for ".scalar(@predFailed).": ".join(", ", @predFailed)."; these genomes are skipped)" : "").".\n") if $typeCount{"nucl"};
 	&msg("        DNA sequences of the CDS predicted by Prodigal were kept (.fnn files).\n") if $cds_nucl eq "yes" && $typeCount{"nucl"};
 	&msg("        $typeCount{'prot'} genomes were provided as protein sequences and have been used directly.\n") if $typeCount{"prot"};
 	&msg("        $typeCount{'ncbi_pair'} genomes were provided as NCBI protein + CDS sequences, paired by locus_tag.\n") if $typeCount{"ncbi_pair"};
@@ -525,7 +605,7 @@ if ($doPredict) {
 		print LOG "        $unit->{'name'}: $unit->{'info'}\n" if $unit->{"info"};
 	}
 	&msg("        The sequence type and source files of each genome are listed in '$TYPEFILE'.\n\n");
-	&writeRecord("predict_done" => &now(), "predict_cds_nucl" => $cds_nucl, "genomes" => $fn1);
+	&writeRecord("predict_done" => &now(), "predict_cds_nucl" => $cds_nucl, "genomes" => $fn1 - @predFailed, "predict_failed" => join(",", @predFailed));
 }
 
 
@@ -594,20 +674,32 @@ if ($task eq "all" || $task eq "hmmsearch") {
 
 	&msg("Step 1: HMM searching against $nfaa proteomes in directory '$TEMdir/TEM0_CDS' with '$hmmFile': \n\n");
 	my $hmmsearch = &tool("hmmsearch");
+	my ($nj1, $tpj1) = &jobPlan($nfaa);
+	&msg("	($nj1 HMM searches at a time, $tpj1 thread(s) each)\n");
+	my @hmmJobs;
 	foreach my $file (@query1) {
-		$genomeNum++;
-		my $onam=$file;
-		$onam=~ s/\.faa$/\.fas/;
-		my $rat= &givePercentage($genomeNum,$nfaa);
-		print ("\r","	Searching against '$file': $genomeNum/$nfaa ($rat).           ");
-		my $rc = &runCmd($hmmsearch, "--tblout", "$TEMdir/TEM1_HMMsearch_out/$onam", "-E", $evalue, "--cpu", $thread, "-o", File::Spec->devnull(), $hmmFile, "$TEMdir/TEM0_CDS/$file");
-		unless ($rc == 0 && -e "$TEMdir/TEM1_HMMsearch_out/$onam") {
-			&fail("Step 1: hmmsearch failed on '$TEMdir/TEM0_CDS/$file' (exit code $rc).\nPlease make sure that 'hmmsearch$EXE' is present in '$BIN_DIR', and that the HMM file '$hmmFile' is correct.");
-		}
+		(my $onam = $file) =~ s/\.faa$/\.fas/;
+		my $out = "$TEMdir/TEM1_HMMsearch_out/$onam";
+		push @hmmJobs, {
+			"name" => $file,
+			"cmd"  => [$hmmsearch, "--tblout", $out, "-E", $evalue, "--cpu", $tpj1, "-o", File::Spec->devnull(), $hmmFile, "$TEMdir/TEM0_CDS/$file"],
+			"log"  => "$out.log",
+			"post" => sub {
+				my ($job, $rc) = @_;
+				if ($rc == 0 && -e $out) {
+					unlink $job->{"log"};
+					return;
+				}
+				unlink $out;
+				return "hmmsearch failed on '$TEMdir/TEM0_CDS/$file' (exit code $rc).".&logTail($job->{"log"});
+			},
+		};
 	}
-	print "\n\n";
+	my @hmmFailed = map { (my $g = $_->{"name"}) =~ s/\.faa$//; $g } &runJobs("Step 1", "	Searching", \@hmmJobs, $nj1);
+	$genomeNum = scalar(@query1) - @hmmFailed;
+	print "\n";
 	&msg("=====Results of $genomeNum HMM searches were written in directory '$TEMdir/TEM1_HMMsearch_out/'!=====\n");
-	&writeRecord("hmm" => $hmm, "hmm_file" => $hmmFile, "hmm_md5" => &md5File($hmmFile), "evalue" => $evalue, "hmmsearch_done" => &now());
+	&writeRecord("hmm" => $hmm, "hmm_file" => $hmmFile, "hmm_md5" => &md5File($hmmFile), "evalue" => $evalue, "hmmsearch_done" => &now(), "hmmsearch_failed" => join(",", @hmmFailed));
 }
 
 
@@ -619,6 +711,10 @@ if ($task eq "all" || $task eq "refine") {
 
 	unless (-d "$TEMdir/TEM1_HMMsearch_out" && -f "$TEMdir/HMMinfo.txt") {
 		&fail("Step 2: The HMM search results ('$TEMdir/TEM1_HMMsearch_out' and '$TEMdir/HMMinfo.txt') are missing. Please run '-task hmmsearch' first.");
+	}
+	foreach my $kf (["predict_failed", "CDS prediction"], ["hmmsearch_failed", "HMM search"]) {
+		&msg("WARNING: the $kf->[1] failed for the following genome(s), which are not included: ".join(", ", split(/,/, $rec{$kf->[0]})).".\n")
+			if $task eq "refine" && $rec{$kf->[0]};
 	}
 	&removePath("$TEMdir/TEM2_HMMsearch_outS") if -e "$TEMdir/TEM2_HMMsearch_outS";
 	&makeDir("$TEMdir/TEM2_HMMsearch_outS");
@@ -943,7 +1039,6 @@ if ($task eq "all" || $task eq "alignment") {
 	&msg("\n\n\n#============= Step 5: Multiple Sequence Alignment ==============# \n\n");
 
 	&makeDir("$TEMdir/TEM5_Alignment");
-	my $num7 = 0;
 	my $muscle = &tool("muscle5");
 	my @alnGenes;
 	foreach (@fgene) {
@@ -951,56 +1046,91 @@ if ($task eq "all" || $task eq "alignment") {
 			&msg("WARNING: Step 5: no sequence was retrieved for gene '$_'; it is skipped.\n");
 			next;
 		}
-		my $outname = $_ . ".fas.fasta";
-		my $an = ($fg < 200) ? "-align" : "-super5";
-		my $rc = &runCmd($muscle, $an, "$TEMdir/TEM4_GeneCluster/$_.fas", "-output", "$TEMdir/TEM5_Alignment/$outname", "-threads", $thread);
-		unless ($rc == 0 && -s "$TEMdir/TEM5_Alignment/$outname") {
-			&fail("Step 5: MUSCLE failed to align '$TEMdir/TEM4_GeneCluster/$_.fas' (exit code $rc).".($rc >= 128 ? " The process was killed, probably because it ran out of memory." : "")."\nPlease make sure that 'muscle5$EXE' is present in '$BIN_DIR'.");
-		}
-		$num7++;
 		push @alnGenes, $_;
-		print "\nStep 5: $_ has been completed! It is the $num7/$fgn file.\n\n";
 	}
+	my ($nj5, $tpj5) = &jobPlan(scalar @alnGenes);
+	&msg("Aligning ".scalar(@alnGenes)." gene clusters with MUSCLE ($nj5 at a time, $tpj5 thread(s) each):\n");
+	my @alnJobs;
+	foreach my $g (@alnGenes) {
+		my $in  = "$TEMdir/TEM4_GeneCluster/$g.fas";
+		my $out = "$TEMdir/TEM5_Alignment/$g.fas.fasta";
+		my $an = ($fg < 200) ? "-align" : "-super5";
+		push @alnJobs, {
+			"name" => $g,
+			"cmd"  => [$muscle, $an, $in, "-output", $out, "-threads", $tpj5],
+			"log"  => "$TEMdir/TEM5_Alignment/$g.muscle.log",
+			"post" => sub {
+				my ($job, $rc) = @_;
+				if ($rc == 0 && -s $out) {
+					unlink $job->{"log"};
+					return;
+				}
+				unlink $out;
+				return "MUSCLE failed to align '$in' (exit code $rc).".($rc >= 128 ? " The process was killed, probably because it ran out of memory." : "").&logTail($job->{"log"});
+			},
+		};
+	}
+	my %alnFailed = map { $_->{"name"} => 1 } &runJobs("Step 5", "	Step 5: Aligning", \@alnJobs, $nj5);
+	@alnGenes = grep { !$alnFailed{$_} } @alnGenes;
+	my $num7 = scalar @alnGenes;
 	&msg("\nTotally, $num7 alignments have been created in '$TEMdir/TEM5_Alignment'!\n\n");
 
 #============= Step 6: Trim Alignments ==============#
 	&msg("\n\n\n#============= Step 6: Trim Alignments ==============#\n\n");
 
 	&makeDir("$TEMdir/TEM6_AlnTrimmed");
-	my $num8 = 0;
-	my @emptyTrim;
-	my $uuu=scalar @alnGenes;
 	my $trimal = &tool("trimal");
-	open (TRI, ">", "$TEMdir/trimAl_Details.txt") or die "Step 6: Can't open '$TEMdir/trimAl_Details.txt': $!\n";
-	print TRI "Gene	Original_Length	Length_trimmed	Percentage\n";
+	my ($nj6) = &jobPlan(scalar @alnGenes);
+	my (%trimLen, @trimJobs);
 	foreach my $filex (@alnGenes) {
 		my $file = "$filex.fas.fasta";
 		(my $outname = $file) =~ s/\.fas//;
-		my $LenO = &alignmentLength("$TEMdir/TEM5_Alignment/$file");
-
-		my $rc = &runCmd($trimal, "-in", "$TEMdir/TEM5_Alignment/$file", "-out", "$TEMdir/TEM6_AlnTrimmed/$outname", "-$trim");
-		if ($rc != 0) {
-			&fail("Step 6: trimAl failed to trim '$TEMdir/TEM5_Alignment/$file' (exit code $rc).\nPlease make sure that 'trimal$EXE' is present in '$BIN_DIR'.");
-		}
-		unless (-s "$TEMdir/TEM6_AlnTrimmed/$outname") {
-			# trimAl writes no file if no column is left (e.g. '-trim nogaps' and a gap in every column).
-			unlink "$TEMdir/TEM6_AlnTrimmed/$outname";
-			print TRI "$filex	$LenO	0	0\n";
-			push @emptyTrim, $filex;
-			&msg("\nWARNING: Step 6: no column of '$file' is left after trimming with '-$trim'; gene '$filex' is skipped.\n");
+		my $out = "$TEMdir/TEM6_AlnTrimmed/$outname";
+		push @trimJobs, {
+			"name" => $filex,
+			"cmd"  => [$trimal, "-in", "$TEMdir/TEM5_Alignment/$file", "-out", $out, "-$trim"],
+			"log"  => "$TEMdir/TEM6_AlnTrimmed/$filex.trimal.log",
+			"post" => sub {
+				my ($job, $rc) = @_;
+				if ($rc != 0) {
+					unlink $out;
+					return "trimAl failed to trim '$TEMdir/TEM5_Alignment/$file' (exit code $rc).".&logTail($job->{"log"});
+				}
+				unlink $job->{"log"};
+				my $LenO = &alignmentLength("$TEMdir/TEM5_Alignment/$file");
+				# trimAl writes no file if no column is left (e.g. '-trim nogaps' and a gap in every column).
+				if (-s $out) {
+					$trimLen{$filex} = [$LenO, &alignmentLength($out)];
+				} else {
+					unlink $out;
+					$trimLen{$filex} = [$LenO, 0];
+				}
+				return;
+			},
+		};
+	}
+	&runJobs("Step 6", "	Step 6: Trimming", \@trimJobs, $nj6);
+	my $num8 = 0;
+	my @emptyTrim;
+	open (TRI, ">", "$TEMdir/trimAl_Details.txt") or die "Step 6: Can't open '$TEMdir/trimAl_Details.txt': $!\n";
+	print TRI "Gene	Original_Length	Length_trimmed	Percentage\n";
+	foreach my $filex (@alnGenes) {
+		unless ($trimLen{$filex}) {
+			print TRI "$filex	".&alignmentLength("$TEMdir/TEM5_Alignment/$filex.fas.fasta")."	failed	NA\n";
 			next;
 		}
-		my $LenA = &alignmentLength("$TEMdir/TEM6_AlnTrimmed/$outname");
-		my $perc = $LenO ? sprintf("%.4f", $LenA/$LenO) : 0;
-		print TRI "$filex	$LenO	$LenA	$perc\n";
-
-		$num8++;
-		my $rat =&givePercentage($num8, $uuu);
-		print ("\r", "	Step 6: Trimming gene cluster ($rat): $filex.");
+		my ($LenO, $LenA) = @{ $trimLen{$filex} };
+		if ($LenA) {
+			$num8++;
+			print TRI "$filex	$LenO	$LenA	".($LenO ? sprintf("%.4f", $LenA/$LenO) : 0)."\n";
+		} else {
+			push @emptyTrim, $filex;
+			print TRI "$filex	$LenO	0	0\n";
+		}
 	}
 	close TRI;
 	&fail("Step 6: no alignment is left after trimming with '-trim $trim'. Please use another '-trim' value.") unless $num8;
-	&msg("\nWARNING: ".scalar(@emptyTrim)." gene(s) without any column left after trimming were skipped: ".join(", ", @emptyTrim).".\n") if @emptyTrim;
+	&msg("\nWARNING: ".scalar(@emptyTrim)." gene(s) without any column left after trimming with '-$trim' were skipped: ".join(", ", @emptyTrim).".\n") if @emptyTrim;
 	&msg("\nTotally, $num8 alignments have been trimmed successfully and written to '$TEMdir/TEM6_AlnTrimmed'!\n\n");
 	&writeRecord("alignment_done" => &now(), "alignment_seq" => $seq_type, "trim" => $trim);
 }
@@ -1164,26 +1294,58 @@ if ($task eq "all" || $task eq "tree_infer") {
 		&makeDir("$TEMdir/TEM7_GeneTrees");
 
 		my $num10=scalar @geneAlnFiles;
-		my $num11 = 0;
-		my @geneTrees;
+		my ($nj7, $tpj7) = &jobPlan($num10);
+		&msg("Step 7: Inferring $num10 gene trees with ".($tree_app eq "iqtree" ? "IQ-TREE" : "FastTree")." ($nj7 at a time, $tpj7 thread(s) each):\n");
+		my (%treeOf, @treeJobs);
 		foreach my $file11 (@geneAlnFiles) {
-			$num11++;
-			print "Step 7: Inferring phylogeny from '$TEMdir/TEM6_AlnTrimmed/$file11': $num11/$num10.\n";
 			my $pre = "$TEMdir/TEM7_GeneTrees/$file11";
+			my $aln = "$TEMdir/TEM6_AlnTrimmed/$file11";
 			if ($tree_app eq "fasttree") {
-				my $rc = &runCapture("$pre.tree.log", $fastProg, @fastArgs, "-out", "$pre.tree", "$TEMdir/TEM6_AlnTrimmed/$file11");
-				&FastreeResponse("$pre.tree.log", $rc);
-				&checkTree("$pre.tree", "The gene tree", "FastTree", "$pre.tree.log");
-				push @geneTrees, "$pre.tree";
+				push @treeJobs, {
+					"name" => $file11,
+					"cmd"  => [$fastProg, @fastArgs, "-out", "$pre.tree", $aln],
+					"log"  => "$pre.tree.log",
+					"env"  => { "OMP_NUM_THREADS" => $tpj7 },    # used by FastTreeMP
+					"post" => sub {
+						my ($job, $rc) = @_;
+						my $e = &fastTreeError("$pre.tree.log", $rc);
+						my $w = $e ? "" : &treeProblem("$pre.tree");
+						$e = "The gene tree '$pre.tree' $w (see '$pre.tree.log')." if $w;
+						if ($e) {
+							unlink "$pre.tree";
+							return "FastTree failed on '$aln': $e";
+						}
+						$treeOf{$file11} = "$pre.tree";
+						return;
+					},
+				};
 			} elsif ($tree_app eq "iqtree") {
 				# All IQ-TREE output files go directly to TEM7_GeneTrees.
-				my $rc = &runCmd($iqProg, @iqArgs, "-s", "$TEMdir/TEM6_AlnTrimmed/$file11", "-pre", $pre, "-T", $thread);
-				&IQtreeResponse("$pre.log", $rc);
-				my $iqTree = (-s "$pre.contree") ? "$pre.contree" : "$pre.treefile";
-				&checkTree($iqTree, "The gene tree", "IQ-TREE", "$pre.log");
-				push @geneTrees, $iqTree;
+				push @treeJobs, {
+					"name" => $file11,
+					"cmd"  => [$iqProg, @iqArgs, "-s", $aln, "-pre", $pre, "-T", $tpj7],
+					"log"  => "$pre.screen.log",
+					"memlog" => "$pre.log",
+					"post" => sub {
+						my ($job, $rc) = @_;
+						my $e = &iqtreeError((-e "$pre.log" ? "$pre.log" : "$pre.screen.log"), $rc);
+						my $iqTree = (-s "$pre.contree") ? "$pre.contree" : "$pre.treefile";
+						my $w = $e ? "" : &treeProblem($iqTree);
+						$e = "The gene tree '$iqTree' $w (see '$pre.log')." if $w;
+						if ($e) {
+							unlink "$pre.contree", "$pre.treefile";
+							return "IQ-TREE failed on '$aln': $e";
+						}
+						unlink "$pre.screen.log";
+						$treeOf{$file11} = $iqTree;
+						return;
+					},
+				};
 			}
 		}
+		&runJobs("Step 7", "	Step 7: Gene trees", \@treeJobs, $nj7);
+		my @geneTrees = map { $treeOf{$_} } grep { $treeOf{$_} } @geneAlnFiles;
+		my $num11 = scalar @geneTrees;
 		&msg("Totally, $num11 phylogenies have been written to '$TEMdir/TEM7_GeneTrees'.\n\n");
 
 	#============= Step 8: Generate consensus Tree / supertree ==============#
@@ -1256,6 +1418,7 @@ if ($tree_app eq "iqtree" && ($task eq "all" || $task eq "tree_infer")) {
 
 ############### Ending Information ###############
 &msg("\n\n\n############### Ending Information ###############\n\n");
+&msg(&failureSummary());
 my ($sec1,$min1,$hour1,$mday1,$mon1,$year1) = localtime(time);
 &msg(sprintf("Job was finished at: %02d:%02d:%02d, %04d-%02d-%02d.\n", $hour1, $min1, $sec1, $year1+1900, $mon1+1, $mday1));
 my $el = time - $START_TIME;
@@ -1276,6 +1439,10 @@ sub msg {
 # Report an error (screen and log file) and stop.
 sub fail {
 	my $m = shift;
+	&killJobs();
+	my $sum = &failureSummary();
+	print "\n\n$sum" if $sum;
+	print LOG "\n\n$sum" if $sum && defined fileno(LOG);
 	print "\n\nERROR: $m\n\n";
 	print LOG "\n\nERROR: $m\n\n" if defined fileno(LOG);
 	close LOG if defined fileno(LOG);
@@ -1330,6 +1497,206 @@ sub runCapture {
 	return ($rc & 127) ? 128 + ($rc & 127) : ($rc >> 8);
 }
 
+########## Parallel jobs ##########
+
+# Number of jobs run at the same time for $n independent tasks, and the number of threads of each job:
+# at most $max (default: $jobs; not more than $n) jobs; the '-thread' threads are shared equally among them.
+sub jobPlan {
+	my ($n, $max) = @_;
+	my $nj = defined $max ? $max : $jobs;
+	$nj = $n if $n < $nj;
+	$nj = 1 if $nj < 1;
+	my $tpj = int($thread / $nj);
+	$tpj = 1 if $tpj < 1;
+	return ($nj, $tpj);
+}
+
+# Run a list of jobs, at most $max at the same time. Each job is a hash:
+#   name   => name shown in messages (genome or gene)
+#   cmd    => [program, arguments]  (run without a shell)
+#   log    => file receiving the screen output (stdout and stderr) of the program
+#   memlog => another log file of the program, searched for 'out of memory' messages (optional)
+#   env    => {NAME => value}       (environment variables for this job only)
+#   pre    => sub { }               (run just before the job is started, e.g. preparing its input)
+#   post   => sub { my ($job, $exitCode) = @_; }   (run when the job has finished; checks its results and
+#             returns nothing if the job succeeded, otherwise the reason of the failure)
+# A job that ran out of memory is run again after the others, with half as many jobs at the same time, then
+# one at a time (a program cannot be given a fixed amount of memory, but fewer jobs leave more for each).
+# A job that still fails is skipped and the others continue: the reason is written to the log file, and a warning
+# is given at the end of the run (sub failureSummary). If more than 20% of the jobs fail, the run stops (sub fail).
+# Returns the failed jobs.
+sub runJobs {
+	my ($step, $label, $jobList, $max) = @_;
+	my $total = scalar @$jobList;
+	return () unless $total;
+	$max = 1 if !$max || $max < 1;
+	my @rounds = ($max);
+	push @rounds, int($max / 2) if int($max / 2) > 1;
+	push @rounds, 1 if $max > 1;
+	my @queue = @$jobList;
+	my ($done, @failed) = (0);
+	foreach my $r (0..$#rounds) {
+		my $m = $rounds[$r];
+		my @retry;
+		if ($r > 0) {
+			&msg("NOTE: $step: ".scalar(@queue)." job(s) ran out of memory and are run again, $m at a time, so that each has more memory: ".join(", ", map { $_->{"name"} } @queue).".\n");
+		}
+		print "\r$label: $done/$total (".&givePercentage($done, $total).").    ";
+		while (@queue || %RUNNING) {
+			while (@queue && scalar(keys %RUNNING) < $m) {
+				my $job = shift @queue;
+				$job->{"pre"}->($job) if $job->{"pre"};
+				my $pid = &spawnJob($job);
+				$RUNNING{$pid} = $job;
+			}
+			my ($pid, $status) = &waitJob();
+			&fail("Lost track of the running programs ($label).") unless defined $pid;
+			my $job = delete $RUNNING{$pid};
+			next unless $job;
+			my $rc = ($status & 127) ? 128 + ($status & 127) : ($status >> 8);
+			my $err = $job->{"post"} ? $job->{"post"}->($job, $rc) : ($rc ? "exit code $rc" : undef);
+			if (defined $err && $err ne "") {
+				if ($r < $#rounds && &isMemoryFailure($rc, $job)) {
+					push @retry, $job;
+					print LOG "\nNOTE: $step: '$job->{'name'}' ran out of memory ($m jobs at the same time); it will be run again with fewer jobs at the same time.\n$err\n" if defined fileno(LOG);
+					next;
+				}
+				$done++;
+				push @failed, $job;
+				my ($first) = split /\n/, $err;
+				$first .= " (also with fewer jobs at the same time)" if $r > 0;
+				push @FAILED, [$step, $job->{"name"}, $first];
+				print "\nWARNING: $step: '$job->{'name'}' failed and is skipped: $first\n";
+				print LOG "\nWARNING: $step: '$job->{'name'}' failed and is skipped:\n$err\n" if defined fileno(LOG);
+				if (@failed > 0.2 * $total) {
+					&fail("$step: ".scalar(@failed)." of $total jobs failed (more than 20%), so the run was stopped.\nThe reasons are given above and in the log file. Please check the input data and the programs in '$BIN_DIR'.");
+				}
+			} else {
+				$done++;
+				print LOG "NOTE: $step: '$job->{'name'}' succeeded when run again with $m job(s) at the same time.\n" if $r > 0 && defined fileno(LOG);
+			}
+			print "\r$label: $done/$total (".&givePercentage($done, $total).").    ";
+		}
+		print "\n";
+		last unless @retry;
+		@queue = @retry;
+	}
+	print LOG "$label: $total jobs finished ($max at a time)".(@failed ? ", ".scalar(@failed)." failed" : "").".\n" if defined fileno(LOG);
+	return @failed;
+}
+
+# Did a job fail because it ran out of memory? Killed by SIGKILL (Linux OOM killer, macOS memory pressure),
+# Windows STATUS_NO_MEMORY, or an 'out of memory' message of the program.
+sub isMemoryFailure {
+	my ($rc, $job) = @_;
+	return 1 if $rc == 137;
+	return 1 if $IS_WIN && ($rc == 0xC0000017 || $rc == 0xC000012D);
+	foreach my $f (grep { defined && -s } ($job->{"log"}, $job->{"memlog"})) {
+		open(my $fh, "<", $f) or next;
+		my $size = -s $f;
+		seek($fh, $size - 200000, 0) if $size > 200000;
+		local $/;
+		my $t = <$fh>;
+		close $fh;
+		return 1 if defined $t && $t =~ /out of memory|bad_alloc|cannot allocate memory|memory allocation failed|not enough memory|insufficient memory|MemoryError|failed to allocate/i;
+	}
+	return 0;
+}
+
+# Warning about the jobs that failed and were skipped (empty if none).
+sub failureSummary {
+	return "" unless @FAILED;
+	my $m = "WARNING: ".scalar(@FAILED)." job(s) failed and were skipped in this run (details in the log file):\n";
+	$m .= "	$_->[0]	$_->[1]	$_->[2]\n" foreach @FAILED;
+	return "$m\n";
+}
+
+# Start one job in the background; returns its process ID.
+# Unix/macOS: fork + exec. Windows: system(1, ...) (asynchronous start of a process).
+sub spawnJob {
+	my $job = shift;
+	my @cmd = @{ $job->{"cmd"} };
+	my %env = %{ $job->{"env"} || {} };
+	my $log = $job->{"log"};
+	if ($IS_WIN) {
+		local @ENV{keys %env} = values %env;
+		my ($oldOut, $oldErr);
+		if (defined $log) {
+			open($oldOut, ">&", \*STDOUT) or die "Can't duplicate STDOUT: $!\n";
+			open($oldErr, ">&", \*STDERR) or die "Can't duplicate STDERR: $!\n";
+			open(STDOUT, ">", $log) or die "Can't open '$log': $!\n";
+			open(STDERR, ">&", \*STDOUT) or die "Can't redirect STDERR: $!\n";
+		}
+		my $pid = system(1, @cmd);
+		my $err = $!;
+		if (defined $log) {
+			open(STDOUT, ">&", $oldOut) or die "Can't restore STDOUT: $!\n";
+			open(STDERR, ">&", $oldErr) or die "Can't restore STDERR: $!\n";
+		}
+		&fail("Can't execute '$cmd[0]': $err") if !defined $pid || $pid == -1 || $pid == 0;
+		return $pid;
+	}
+	my $pid = fork();
+	&fail("Can't start '$cmd[0]': $!") unless defined $pid;
+	if ($pid == 0) {
+		# Child process: never returns to the Perl code of the parent.
+		$SIG{__DIE__} = 'DEFAULT';
+		@ENV{keys %env} = values %env;
+		if (defined $log) {
+			open(STDOUT, ">", $log) or POSIX::_exit(126);
+			open(STDERR, ">&", \*STDOUT) or POSIX::_exit(126);
+		}
+		{ no warnings 'exec'; exec { $cmd[0] } @cmd; }
+		print STDERR "Can't execute '$cmd[0]': $!\n";
+		POSIX::_exit(127);
+	}
+	return $pid;
+}
+
+# Wait until one of the running jobs has finished; returns (pid, status).
+sub waitJob {
+	unless ($IS_WIN) {
+		while (1) {
+			my $pid = waitpid(-1, 0);
+			if ($pid == -1) {
+				next if $!{EINTR};
+				return (undef);
+			}
+			return ($pid, $?) if $RUNNING{$pid};
+		}
+	}
+	while (%RUNNING) {
+		foreach my $pid (keys %RUNNING) {
+			my $r = waitpid($pid, POSIX::WNOHANG());
+			return ($pid, $?) if $r == $pid;
+			return ($pid, 255 << 8) if $r == -1;
+		}
+		select(undef, undef, undef, 0.2);
+	}
+	return (undef);
+}
+
+# Stop all running jobs (called on errors).
+sub killJobs {
+	return unless %RUNNING;
+	my @p = keys %RUNNING;
+	%RUNNING = ();
+	kill(($IS_WIN ? 'KILL' : 'TERM'), @p);
+	waitpid($_, 0) foreach @p;
+}
+
+# The last lines of a log file, to be shown in an error message.
+sub logTail {
+	my ($f, $n) = @_;
+	$n ||= 15;
+	return "" unless defined $f && -s $f;
+	open(my $fh, "<", $f) or return "";
+	my @l = <$fh>;
+	close $fh;
+	@l = @l[-$n..-1] if @l > $n;
+	return "\nLast messages in '$f':\n".join("", @l);
+}
+
 sub makeDir {
 	my $d = shift;
 	mkpath($d) unless -d $d;
@@ -1352,7 +1719,7 @@ sub cleanAfterPrediction {
 		next if $keep{$it};
 		&removePath("$TEMdir/$it");
 	}
-	&deleteRecord(qw(hmm hmm_file hmm_md5 evalue hmmsearch_done refine_done gene_cutoff genome_cutoff refine_evalue alignment_done alignment_seq trim));
+	&deleteRecord(qw(hmm hmm_file hmm_md5 evalue hmmsearch_done hmmsearch_failed refine_done gene_cutoff genome_cutoff refine_evalue alignment_done alignment_seq trim));
 }
 
 ########## Record file: one 'key=value' per line ##########
@@ -1499,21 +1866,22 @@ sub alignmentLength {
 	return length($seqs->{$ids->[0]});
 }
 
+# Problem of a tree file ('' if it is a complete Newick tree).
+sub treeProblem {
+	my $file = shift;
+	return "was not created" unless -e $file;
+	return "is empty" if -z $file;
+	open(my $fh, "<", $file) or return "can't be read ($!)";
+	local $/;
+	my $c = <$fh>;
+	close $fh;
+	return ($c =~ /\(.*\)[^;]*;/s) ? "" : "does not contain a complete tree";
+}
+
 # Stop with an explanation if a tree file is missing, empty or not a Newick tree.
 sub checkTree {
 	my ($file, $desc, $app, $appLog) = @_;
-	my $why;
-	if (!-e $file) {
-		$why = "was not created";
-	} elsif (-z $file) {
-		$why = "is empty";
-	} else {
-		open(my $fh, "<", $file) or &fail("Can't open '$file': $!");
-		local $/;
-		my $c = <$fh>;
-		close $fh;
-		$why = "does not contain a complete tree" unless $c =~ /\(.*\)[^;]*;/s;
-	}
+	my $why = &treeProblem($file);
 	return unless $why;
 	my $m = "$desc '$file' $why.\nThis occurs probably due to memory limitation (out of memory) or an interruption when running $app.\n";
 	$m .= "Please check the messages of $app in '$appLog'.\n" if $appLog && -e $appLog;
@@ -1534,29 +1902,36 @@ sub copyTree {
 	close $fo;
 }
 
-# Check the messages and exit code of FastTree.
-sub FastreeResponse {
+# Problem reported by FastTree ('' if none).
+sub fastTreeError {
 	my ($logfile, $rc) = @_;
-	my $response11 = "";
+	my $r = "";
 	if (open(my $fh, "<", $logfile)) {
 		local $/;
-		$response11 = <$fh>;
+		$r = <$fh>;
 		close $fh;
 	}
-	$response11 = "" unless defined $response11;
-	if ($response11 =~ /truncated/i && $response11 =~ /be too long/i) {
-		&fail("Step 7: EasyCGTree stopped when executing 'FastTree':\n$response11\n\nPlease check whether the genome/proteome files were formatted correctly.\nPlease find more information in section 3.1 of the Manual.");
-	} elsif ($response11 =~ /out of memory/i || $rc >= 128) {
-		&fail("Step 7: EasyCGTree stopped when executing 'FastTree' (exit code $rc):\n$response11\n\nThis ERROR occurred probably because 'FastTree' needs larger memory space than that of your computer. Please find a more powerful PC or server to complete the run.");
+	$r = "" unless defined $r;
+	if ($r =~ /truncated/i && $r =~ /be too long/i) {
+		return "FastTree stopped:\n$r\nPlease check whether the genome/proteome files were formatted correctly (section 3.1 of the Manual).";
+	} elsif ($r =~ /out of memory/i || $rc >= 128) {
+		return "FastTree stopped (exit code $rc), probably because it needs more memory than available. Please use a more powerful PC or server.\n$r";
 	} elsif ($rc != 0) {
-		&fail("Step 7: 'FastTree' exited with an error (exit code $rc):\n$response11");
+		return "FastTree exited with an error (exit code $rc):\n$r";
 	}
+	return "";
 }
 
-# Check the exit code of IQ-TREE and show the error messages from its log file.
-sub IQtreeResponse {
+# Check the messages and exit code of FastTree; stop on errors.
+sub FastreeResponse {
+	my $e = &fastTreeError(@_);
+	&fail("Step 8: $e") if $e;
+}
+
+# Problem reported by IQ-TREE ('' if none).
+sub iqtreeError {
 	my ($logfile, $rc) = @_;
-	return if $rc == 0;
+	return "" if $rc == 0;
 	my @err;
 	my $txt = "";
 	if (open(my $fh, "<", $logfile)) {
@@ -1572,7 +1947,13 @@ sub IQtreeResponse {
 	if ($txt =~ /Tree taxa and alignment sequence do not match/) {
 		$m .= "\nThis is a known problem of IQ-TREE 2.2.0 when it runs with several threads. Please update IQ-TREE (e.g. IQ-TREE 3, https://iqtree.github.io), or use '-thread 1'.";
 	}
-	&fail($m);
+	return $m;
+}
+
+# Check the exit code of IQ-TREE and show the error messages from its log file; stop on errors.
+sub IQtreeResponse {
+	my $e = &iqtreeError(@_);
+	&fail($e) if $e;
 }
 
 # Model, how it was chosen, log-likelihood and BIC of the final tree from an IQ-TREE report (.iqtree).
@@ -1940,7 +2321,8 @@ sub printOptionsJson {
 		{ "name" => "trim", "type" => "choice", "default" => "strict", "values" => ["gappyout", "strict", "strictplus", "nogaps"], "tasks" => ["all", "alignment"] },
 		{ "name" => "tree", "type" => "choice", "default" => "sm", "values" => ["sm", "st", "cs"], "tasks" => ["all", "refine", "tree_infer"] },
 		{ "name" => "tree_app", "type" => "choice", "default" => "fasttree", "values" => ["fasttree", "iqtree"], "tasks" => ["all", "tree_infer"] },
-		{ "name" => "thread", "type" => "int", "default" => 4, "min" => 1, "tasks" => ["all", "hmmsearch", "alignment", "tree_infer"] },
+		{ "name" => "thread", "type" => "int", "default" => 4, "min" => 1, "tasks" => ["all", "predict", "hmmsearch", "alignment", "tree_infer"] },
+		{ "name" => "jobs", "type" => "text", "default" => "auto", "tasks" => ["all", "predict", "hmmsearch", "alignment", "tree_infer"] },
 		{ "name" => "dry_run", "type" => "bool", "default" => 0 },
 	);
 	print JSON::PP->new->canonical(1)->encode({ "script" => "EasyCGTree.pl", "version" => $VERSION, "options" => \@o }), "\n";
@@ -1968,6 +2350,77 @@ sub cpuCount {
 	}
 	$n =~ s/\s+//g;
 	return ($n =~ /^\d+$/ && $n > 0) ? $n : 0;
+}
+
+# Memory available (free for new programs) when the run starts, in GB, and how it was found: (GB, text),
+# (0, '') if unknown. Uses only core Perl: /proc/meminfo and the cgroup limit of containers and job schedulers
+# (Linux), vm_stat (macOS), wmic or PowerShell (Windows). The total memory is used if the available memory
+# cannot be determined.
+sub availableMemoryGB {
+	my ($bytes, $total) = (0, 0);
+	if ($^O eq 'MSWin32') {
+		my $o = `wmic path Win32_PerfFormattedData_PerfOS_Memory get AvailableBytes 2>NUL` || "";
+		($bytes) = $o =~ /(\d{6,})/;
+		unless ($bytes) {
+			$o = `powershell -NoProfile -Command "(Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory).AvailableBytes" 2>NUL` || "";
+			($bytes) = $o =~ /(\d{6,})/;
+		}
+		unless ($bytes) {
+			$o = `wmic ComputerSystem get TotalPhysicalMemory 2>NUL` || "";
+			($total) = $o =~ /(\d{6,})/;
+			unless ($total) {
+				$o = `powershell -NoProfile -Command "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory" 2>NUL` || "";
+				($total) = $o =~ /(\d{6,})/;
+			}
+		}
+	} elsif ($^O eq 'darwin') {
+		# Free, inactive and speculative pages can be used by new programs.
+		my $o = `vm_stat 2>/dev/null` || "";
+		my ($ps) = $o =~ /page size of (\d+) bytes/;
+		if ($ps) {
+			my $pages = 0;
+			foreach my $k ("free", "inactive", "speculative") {
+				$pages += $1 if $o =~ /Pages $k:\s+(\d+)/;
+			}
+			$bytes = $pages * $ps;
+		}
+		unless ($bytes) {
+			$o = `sysctl -n hw.memsize 2>/dev/null` || "";
+			($total) = $o =~ /(\d+)/;
+		}
+	} else {
+		if (open(my $fh, "<", "/proc/meminfo")) {
+			my %m;
+			while (my $l = <$fh>) {
+				$m{$1} = $2 * 1024 if $l =~ /^(\w+):\s+(\d+)\s*kB/i;
+			}
+			close $fh;
+			$bytes = $m{"MemAvailable"} || (($m{"MemFree"} || 0) + ($m{"Buffers"} || 0) + ($m{"Cached"} || 0));
+			$total = $m{"MemTotal"} || 0 unless $bytes;
+		}
+		# A smaller limit set for this process (Docker, Slurm ...): limit minus usage, cgroup v2, then v1.
+		foreach my $cg (["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"],
+				["/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"]) {
+			next unless open(my $fh, "<", $cg->[0]);
+			my $lim = <$fh>;
+			close $fh;
+			last unless defined $lim && $lim =~ /^(\d+)\s*$/;
+			$lim = $1;
+			my $use = 0;
+			if (open(my $fu, "<", $cg->[1])) {
+				my $u = <$fu>;
+				close $fu;
+				$use = $1 if defined $u && $u =~ /^(\d+)/;
+			}
+			my $free = $lim - $use;
+			$free = 0 if $free < 0;
+			$bytes = $free if $lim > 0 && (!$bytes || $free < $bytes);
+			last;
+		}
+	}
+	return ($bytes / 1024**3, "available") if $bytes && $bytes > 0;
+	return ($total / 1024**3, "total") if $total && $total > 0;
+	return (0, "");
 }
 
 # Message for a missing profile HMM: the HMM sets are downloaded separately (folder 'HMM' of the repository).

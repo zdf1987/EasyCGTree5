@@ -1,7 +1,7 @@
-# EasyCGTree 5.0
+# EasyCGTree 5.1
 
 **An Easy Tool for Constructing Core-Gene Tree** — a pipeline for prokaryotic phylogenomic analysis based on core gene sets,
-with the graphical interface **EasyCGTree_GUI 1.0** for Windows, Linux and macOS.
+with the graphical interface **EasyCGTree_GUI 1.1** for Windows, Linux and macOS.
 
 [中文说明见下文](#中文说明)
 
@@ -15,6 +15,11 @@ format): CDS prediction (Prodigal), search of core genes with profile HMMs (HMME
 trimming (trimAl), and tree inference by the supermatrix, supertree (ASTRAL) or consensus approach (FastTree, IQ-TREE).
 Version 5.0 adds the graphical interface, macOS support, NCBI annotation files as input, trees from nucleotide
 alignments, and SNP analyses (core-genome SNPs, SNP trees, strain- and clade-specific SNPs).
+Version 5.1 runs the steps that process many independent files in parallel (CDS prediction, HMM search, alignment,
+trimming and gene trees): CDS prediction with one job per thread, the other steps with half of the threads and at
+least 2 GB of the memory available at the start per job (or the number set with '-jobs'). A job that runs out of
+memory is run again with fewer jobs at the same time. A job that fails (e.g. a genome too short for Prodigal) is skipped with a warning instead of stopping
+the run, unless more than 20% of the jobs of a step fail.
 
 ## Download
 
@@ -62,7 +67,7 @@ The third-party programs in the folder `bin` are distributed under their own lic
 ## 中文说明
 
 **EasyCGTree**（An Easy Tool for Constructing Core-Gene Tree）是基于核心基因集的原核生物系统基因组学分析软件，
-5.0 版包含可在Windows、Linux 和 macOS 系统中运行的图形界面 **EasyCGTree_GUI 1.0**。
+包含可在Windows、Linux 和 macOS 系统中运行的图形界面 **EasyCGTree_GUI 1.1**（5.0 版起提供图形界面）。
 
 - GitHub 仓库：https://github.com/zdf1987/EasyCGTree5
 - Gitee 仓库（镜像，中国大陆用户推荐）：https://gitee.com/zdf1987/EasyCGTree5
@@ -72,7 +77,10 @@ The third-party programs in the folder `bin` are distributed under their own lic
 以 FASTA 格式的微生物基因组（蛋白和/或 DNA 序列）为输入，依次完成 CDS 预测（Prodigal）、用 profile HMM 检索核心基因
 （HMMER）、筛选、比对（MUSCLE）与修剪（trimAl），并用超矩阵法、超树法（ASTRAL）或一致树法（FastTree、IQ-TREE）构建
 最大似然树。5.0 版新增图形界面、macOS 支持、NCBI 注释文件输入、基于核酸比对建树，以及 SNP 分析（核心基因组 SNP、
-SNP 树、菌株与分支特异 SNP统计）。
+SNP 树、菌株与分支特异 SNP统计）。5.1 版将处理大量独立文件的步骤（CDS 预测、HMM 检索、比对、修剪和基因树构建）
+改为并行运行：CDS 预测每个线程一个任务；其他步骤的并行任务数为线程数的一半，并保证每个任务至少有运行开始时
+可用内存中的 2 GB（也可用 '-jobs' 指定）。因内存不足而失败的任务会以更少的并行任务数重新运行。个别任务出错（如基因组过短，Prodigal
+无法预测）时跳过该任务并给出警告，其余任务继续运行；同一步骤中超过 20% 的任务出错时停止运行。
 
 ### 下载
 

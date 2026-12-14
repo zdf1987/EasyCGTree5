@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 #
 # EasyCGTree_SpecificSNP - strain- and clade-specific SNPs on a tree, based on EasyCGTree_SNP
-# Part of EasyCGTree 5.0, by Dao-Feng Zhang
+# Part of EasyCGTree 5.1, by Dao-Feng Zhang
 #
 # The SNP alignment and SNP positions made by EasyCGTree_SNP.pl are used (it is run first if they are
 # missing). Each strain name in the tree gets '_<number of strain-specific SNPs>', and each clade gets
@@ -20,8 +20,8 @@ use FindBin qw($RealBin);
 
 $| = 1;
 
-my $VERSION = "5.0";    # version of EasyCGTree
-my $UPDATE  = "2026-09-28";
+my $VERSION = "5.1";    # version of EasyCGTree
+my $UPDATE  = "2026-12-14";
 my $START_TIME = time;
 my ($sec,$min,$hour,$mday,$mon,$year) = localtime($START_TIME);
 my $STAMP     = sprintf("%04d-%02d-%02d-%02d-%02d", $year+1900, $mon+1, $mday, $hour, $min);
@@ -71,6 +71,9 @@ Optional Options:
 	           used. The count of each branch does not depend on the rooting of the tree.
 -thread <Int>
 	Number of threads (used only when EasyCGTree_SNP.pl has to be run). [default: 4]
+-jobs <Int or 'auto'>
+	Number of programs run at the same time (used only when EasyCGTree_SNP.pl has to be run; see
+	'perl EasyCGTree.pl -help'). [default: auto]
 -help <no value required>
 	Display this message.
 -options_json <no value required>
@@ -87,7 +90,7 @@ or '<tree file name>.specific_snp' with '-tree'):
 
 ########## Options ##########
 my %opt;
-GetOptions(\%opt, "input:s", "outdir:s", "hmm:s", "tree_app:s", "tree:s", "outgroup:s", "mode:s", "thread:i", "help!", "options_json!")
+GetOptions(\%opt, "input:s", "outdir:s", "hmm:s", "tree_app:s", "tree:s", "outgroup:s", "mode:s", "thread:i", "jobs:s", "help!", "options_json!")
 	or die "@usage\n\nERROR: Unrecognized option (see above).\n\n";
 if ($opt{"options_json"}) {
 	&printOptionsJson();
@@ -146,6 +149,7 @@ unless ($set) {
 	&msg("No SNP results were found in '$outDir'; EasyCGTree_SNP.pl will be run first.\n\n");
 	my @cmd = ($^X, $SNP_SCRIPT, "-input", $inputDir, "-outdir", $outDir, "-thread", $thread, "-tree_app", $tree_app);
 	push @cmd, ("-hmm", $opt{"hmm"}) if defined $hmmWanted;
+	push @cmd, ("-jobs", $opt{"jobs"}) if defined $opt{"jobs"} && $opt{"jobs"} ne "" && lc($opt{"jobs"}) ne "auto";
 	push @cmd, "-no_tree" if defined $opt{"tree"} && $opt{"tree"} ne "";
 	&msg("Running: perl EasyCGTree_SNP.pl ".join(" ", @cmd[2..$#cmd])."\n\n");
 	my $rc = system(@cmd);
@@ -697,6 +701,7 @@ sub printOptionsJson {
 		{ "name" => "outgroup", "type" => "text", "default" => undef },
 		{ "name" => "mode", "type" => "choice", "default" => "exclusive", "values" => ["exclusive", "strict"] },
 		{ "name" => "thread", "type" => "int", "default" => 4, "min" => 1 },
+		{ "name" => "jobs", "type" => "text", "default" => "auto" },
 	);
 	print JSON::PP->new->canonical(1)->encode({ "script" => "EasyCGTree_SpecificSNP.pl", "version" => $VERSION, "options" => \@o }), "\n";
 }

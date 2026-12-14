@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 #
 # Gene_Prevelence - distribution of the genes of a profile HMM set in the genomes of an EasyCGTree run
-# Part of EasyCGTree 5.0, by Dao-Feng Zhang
+# Part of EasyCGTree 5.1, by Dao-Feng Zhang
 #
 # The HMM search results of EasyCGTree ('<input>_TEM/TEM1_HMMsearch_out') are summarized: which genes
 # were found in which genome, in how many copies, and how many genomes/genes would pass the cutoffs of
@@ -20,8 +20,8 @@ use Digest::MD5;
 
 $| = 1;
 
-my $VERSION = "5.0";    # version of EasyCGTree
-my $UPDATE  = "2026-10-09";
+my $VERSION = "5.1";    # version of EasyCGTree
+my $UPDATE  = "2026-12-14";
 my $START_TIME = time;
 my ($sec,$min,$hour,$mday,$mon,$year) = localtime($START_TIME);
 my $STAMP     = sprintf("%04d-%02d-%02d-%02d-%02d", $year+1900, $mon+1, $mday, $hour, $min);
@@ -62,6 +62,9 @@ Optional Options:
 	Gene cutoff for the preview of the EasyCGTree screening. [default: 0.8]
 -thread <Int>
 	Number of threads (used only when the HMM search has to be run). [default: 4]
+-jobs <Int or 'auto'>
+	Number of proteomes searched at the same time (used only when the HMM search has to be run; see
+	'perl EasyCGTree.pl -help'). [default: auto]
 -help <no value required>
 	Display this message.
 -options_json <no value required>
@@ -89,7 +92,7 @@ to find HMMs of a set that overlap.
 
 ########## Options ##########
 my %opt;
-GetOptions(\%opt, "input:s", "outdir:s", "hmm:s", "evalue:f", "force!", "genome_cutoff:f", "gene_cutoff:f", "thread:i", "help!", "options_json!")
+GetOptions(\%opt, "input:s", "outdir:s", "hmm:s", "evalue:f", "force!", "genome_cutoff:f", "gene_cutoff:f", "thread:i", "jobs:s", "help!", "options_json!")
 	or die "@usage\n\nERROR: Unrecognized option (see above).\n\n";
 if ($opt{"options_json"}) {
 	&printOptionsJson();
@@ -192,6 +195,7 @@ if ($runSearch) {
 	my @cmd = ($^X, $ECG, "-input", $inputDir, "-outdir", $outDir, "-task", "hmmsearch", "-thread", $thread);
 	push @cmd, ("-hmm", $hmmWantedFile) if defined $hmmWantedFile;
 	push @cmd, ("-evalue", $opt{"evalue"}) if exists $opt{"evalue"};
+	push @cmd, ("-jobs", $opt{"jobs"}) if defined $opt{"jobs"} && $opt{"jobs"} ne "" && lc($opt{"jobs"}) ne "auto";
 	&msg("Running: perl EasyCGTree.pl ".join(" ", @cmd[2..$#cmd])."\n\n");
 	my $rc = system(@cmd);
 	$rc = ($rc == -1) ? 255 : ($rc & 127) ? 128 + ($rc & 127) : ($rc >> 8);
@@ -464,6 +468,7 @@ sub printOptionsJson {
 		{ "name" => "genome_cutoff", "type" => "float", "default" => 0.8, "min" => 0, "max" => 1 },
 		{ "name" => "gene_cutoff", "type" => "float", "default" => 0.8, "min" => 0, "max" => 1 },
 		{ "name" => "thread", "type" => "int", "default" => 4, "min" => 1 },
+		{ "name" => "jobs", "type" => "text", "default" => "auto" },
 	);
 	print JSON::PP->new->canonical(1)->encode({ "script" => "Gene_Prevelence.pl", "version" => $VERSION, "options" => \@o }), "\n";
 }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-EasyCGTree_GUI - graphical interface for EasyCGTree 5.0
-Version 1.0 by Dao-Feng Zhang
+EasyCGTree_GUI - graphical interface for EasyCGTree 5.1
+Version 1.1 by Dao-Feng Zhang
 
 The GUI only collects the parameters, shows the command lines and runs the Perl scripts of EasyCGTree;
 all the analysis is done by the scripts. Requirements: Python 3.9+ and PySide6 ('pip install PySide6'),
@@ -21,6 +21,9 @@ import signal
 import codecs
 import threading
 import subprocess
+import time
+import traceback
+import faulthandler
 from pathlib import Path
 
 try:
@@ -42,7 +45,7 @@ except ImportError:
     sys.exit(1)
 
 
-GUI_VERSION = "1.0"
+GUI_VERSION = "1.1"
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
 EXE = ".exe" if IS_WIN else ""
@@ -133,9 +136,38 @@ TR = {
                       "without renaming or running anything ('-dry_run').",
                       "显示输入文件将如何分组和处理（基因组名称、序列类型、NCBI文件），不重命名也不运行任何程序（'-dry_run'）。"),
     "thread": ("Threads", "线程数"),
-    "h_thread": ("Number of threads used by HMMER, MUSCLE, FastTree, IQ-TREE and ASTRAL. The maximum is the number of "
-                 "CPU cores of this computer; the scripts also lower a larger value themselves (with a warning).",
-                 "HMMER、MUSCLE、FastTree、IQ-TREE和ASTRAL使用的线程数。上限为本机CPU核心数；若设置更大，脚本也会自动降为核心数并给出提示后继续运行。"),
+    "h_thread": ("Total number of threads used by Prodigal, HMMER, MUSCLE, trimAl, FastTree, IQ-TREE and ASTRAL; they are "
+                 "shared equally among the parallel jobs (see 'Parallel jobs'). The maximum is the number of CPU cores of "
+                 "this computer; the scripts also lower a larger value themselves (with a warning).",
+                 "Prodigal、HMMER、MUSCLE、trimAl、FastTree、IQ-TREE和ASTRAL使用的线程总数，在并行任务间平均分配（见'并行任务数'）。"
+                 "上限为本机CPU核心数；若设置更大，脚本也会自动降为核心数并给出提示后继续运行。"),
+    "jobs": ("Parallel jobs", "并行任务数"),
+    "jobs_auto": ("auto", "自动"),
+    "h_jobs": ("Number of programs run at the same time in the steps that process many independent files: CDS prediction "
+               "(one job per genome), HMM search (one per proteome), alignment and trimming (one per gene) and gene trees "
+               "(supertree/consensus, one per gene) ('-jobs').\n\nauto (default): CDS prediction one job per thread; the "
+               "other steps half of the threads, but at most one job per 2 GB of the memory available when the run starts.\n"
+               "A number (at most the number of threads) is used for all these steps. Use a smaller number if memory is "
+               "short. Jobs that run out of memory are run again with fewer jobs at the same time; failed jobs are skipped "
+               "with a warning at the end of the log (the run stops if more than 20% of the jobs of a step fail).",
+               "在处理大量独立文件的步骤中同时运行的程序数：CDS预测（每个基因组一个任务）、HMM检索（每个蛋白组一个）、比对与修剪"
+               "（每个基因一个）以及基因树（超树/一致树，每个基因一个）（'-jobs'）。\n\n自动（默认）：CDS预测每个线程一个任务；其他步骤为"
+               "线程数的一半，但每个任务至少有运行开始时可用内存中的2 GB。\n填写数值（不超过线程数）时，所有这些步骤都使用该值。内存不足时请调小。"
+               "因内存不足而失败的任务会以更少的并行任务数重新运行；出错的任务被跳过，并在日志末尾给出警告（同一步骤超过20%的任务出错时停止运行）。"),
+    "h_jobs_snp": ("Number of programs run at the same time ('-jobs'): passed to EasyCGTree when its tasks have to be run "
+                   "(CDS prediction, HMM search, alignment), and used for reading the column maps of the gene alignments.\n\n"
+                   "auto (default): as in the Main pipeline (half of the threads, at least 2 GB of memory per job). A number "
+                   "(at most the number of threads) is used for all these steps.",
+                   "同时运行的程序数（'-jobs'）：需要运行EasyCGTree的任务时（CDS预测、HMM检索、比对）传给EasyCGTree，也用于读取各基因比对的列对应关系。\n\n"
+                   "自动（默认）：与主流程相同（线程数的一半，每个任务至少2 GB内存）。填写数值（不超过线程数）时，所有这些步骤都使用该值。"),
+    "h_jobs_hmm": ("Number of gene families aligned (MUSCLE) and built (hmmbuild) at the same time ('-jobs').\n\nauto (default): "
+                   "MUSCLE half of the threads, but at most one job per 2 GB of the memory available at the start; hmmbuild one "
+                   "job per thread. A number (at most the number of threads) is used for both. Families that run out of memory "
+                   "are run again with fewer jobs at the same time; failed families are skipped with a warning (the run stops if "
+                   "more than 20% fail).",
+                   "同时比对（MUSCLE）和构建HMM（hmmbuild）的基因家族数（'-jobs'）。\n\n自动（默认）：MUSCLE为线程数的一半，但每个任务至少有运行开始时"
+                   "可用内存中的2 GB；hmmbuild每个线程一个任务。填写数值（不超过线程数）时，两者都使用该值。因内存不足而失败的家族会以更少的并行任务数"
+                   "重新运行；出错的家族被跳过并给出警告（超过20%出错时停止运行）。"),
     "task": ("Task", "任务"),
     "h_task": ("Which part of the pipeline is run. Tick the tasks; they must follow each other, so ticking two tasks also "
                "ticks the ones between them. All five ticked = 'all' (one command); otherwise one EasyCGTree command per task is made, and the commands are run one after the other. The later tasks use the results of the earlier ones in "
@@ -315,7 +347,8 @@ TR = {
     "h_gc": ("Directory with one FASTA file of protein sequences per gene family. The file name (without extension) "
              "becomes the gene name. The input files are not changed.",
              "每个基因家族一个蛋白序列FASTA文件的文件夹。文件名（不含扩展名）即基因名。不会修改输入文件。"),
-    "h_thread_hmm": ("Number of threads used by MUSCLE.", "MUSCLE使用的线程数。"),
+    "h_thread_hmm": ("Total number of threads used by MUSCLE and hmmbuild; they are shared among the parallel jobs.",
+                     "MUSCLE和hmmbuild使用的线程总数，在并行任务间平均分配。"),
     "g_hmm_aln": ("Alignment", "比对"),
     "hmm_aln": ("Already aligned", "已比对"),
     "h_hmm_aln": ("The files are aligned FASTA files; they are not aligned again.", "输入文件已是比对好的FASTA文件，不再重新比对。"),
@@ -353,6 +386,9 @@ TR = {
     "st_finished": ("Finished.", "完成。"),
     "st_failed": ("Stopped with an error (exit code {rc}). See the log.", "出错停止（退出码{rc}），请查看日志。"),
     "st_stopped": ("Stopped by the user.", "已被用户停止。"),
+    "st_killed": ("The script was killed by the system (signal {sig}), probably because the computer ran out of memory. "
+                  "Use fewer parallel jobs or threads, close other programs, or use FastTree instead of IQ-TREE.",
+                  "脚本被系统强制结束（信号{sig}），很可能是内存不足。请减少并行任务数或线程数、关闭其他程序，或用FastTree代替IQ-TREE。"),
     "st_hmm_incompatible": ("cannot be read by the hmmsearch in bin (HMMER {v})", "bin中的hmmsearch（HMMER {v}）无法读取"),
     # messages
     "msg_required": ("Please set '{label}'.", "请设置'{label}'。"),
@@ -389,9 +425,13 @@ TR = {
     "type_ncbi_cds": ("NCBI CDS, translated", "NCBI CDS，翻译得到蛋白"),
     "dlg_settings": ("Paths and programs", "路径与程序"),
     "set_home": ("EasyCGTree directory", "EasyCGTree目录"),
-    "h_set_home": ("Directory containing EasyCGTree.pl and the other scripts, 'bin' and 'HMM'. If the GUI is in this "
-                   "directory, it is found automatically.",
-                   "包含EasyCGTree.pl等脚本、'bin'和'HMM'的目录。如果GUI就放在该目录中，会自动识别。"),
+    "h_set_home": ("Directory containing EasyCGTree.pl and the other scripts, 'bin' and 'HMM'. If the GUI is in such a "
+                   "directory, this directory is always used (also after the GUI has been moved or copied); the setting is "
+                   "needed only for a GUI kept elsewhere.",
+                   "包含EasyCGTree.pl等脚本、'bin'和'HMM'的目录。如果GUI所在的目录就是这样的目录，则总是使用该目录（GUI被移动或复制后也一样）；"
+                   "只有GUI放在其他位置时才需要设置。"),
+    "msg_relocated": ("EasyCGTree directory: {new} (before: {old}). The paths of the earlier start were adjusted.",
+                      "EasyCGTree目录：{new}（之前为：{old}）。已按新位置调整上次启动保存的路径。"),
     "set_bin": ("bin directory", "bin目录"),
     "h_set_bin": ("Directory with the programs (hmmsearch, muscle5, ...). Empty: '<EasyCGTree directory>/bin'.",
                   "存放程序（hmmsearch、muscle5等）的目录。留空：'<EasyCGTree目录>/bin'。"),
@@ -618,8 +658,11 @@ def prediction_match(input_dir, outdir, seq, keep):
     files = set(input_files(inp))
     if files != used:
         return False, ""
-    t0 = (tem / "Genome_SeqType.txt").stat().st_mtime
-    if any((inp / f).stat().st_mtime > t0 for f in files):
+    try:   # files may be renamed or removed by a running job
+        t0 = (tem / "Genome_SeqType.txt").stat().st_mtime
+        if any((inp / f).stat().st_mtime > t0 for f in files):
+            return False, ""
+    except OSError:
         return False, ""
     if seq == "nucl" or keep:
         for r in rows:
@@ -893,10 +936,17 @@ def write_tree_options(path, values):
         fh.write("\n".join(lines) + "\n")
 
 
+def same_path(a, b):
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return str(a) == str(b)
+
+
 def find_perl(configured=""):
-    """Perl interpreter: the configured one, else from PATH or common places."""
-    if configured:
-        return configured if os.path.isfile(configured) else ""
+    """Perl interpreter: the configured one (if it still exists), else from PATH or common places."""
+    if configured and os.path.isfile(configured):
+        return configured
     p = shutil.which("perl")
     if p:
         return p
@@ -915,8 +965,38 @@ def no_window_flags():
     return 0x08000000 if IS_WIN else 0  # CREATE_NO_WINDOW
 
 
+def child_env(env=None):
+    """Environment for the programs started by the GUI. A program made with PyInstaller (one file) sets
+    LD_LIBRARY_PATH (Linux) / DYLD_LIBRARY_PATH (macOS) to its unpacked folder; the programs started from it
+    (perl, prodigal, iqtree3, the file manager ...) would then load the libraries bundled with the GUI (libstdc++,
+    libz, libglib ...) instead of their own, which can make them fail or crash. The original value is restored."""
+    env = dict(os.environ if env is None else env)
+    if getattr(sys, "frozen", False):
+        for var in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+            orig = env.pop(var + "_ORIG", None)
+            if orig:
+                env[var] = orig
+            else:
+                env.pop(var, None)
+    return env
+
+
+def open_url(url):
+    """QDesktopServices.openUrl, but on Linux (program made with PyInstaller) with the clean environment."""
+    if getattr(sys, "frozen", False) and sys.platform.startswith("linux") and shutil.which("xdg-open"):
+        target = url.toLocalFile() if url.isLocalFile() else url.toString()
+        try:
+            subprocess.Popen(["xdg-open", target], env=child_env(), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return
+        except OSError:
+            pass
+    QDesktopServices.openUrl(url)
+
+
 def capture(argv, env=None, timeout=60, cwd=None):
     """Run a short command, return (exit code, output text). Exit code -1: could not be started; -2: timeout."""
+    env = child_env(env)
     try:
         r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                            env=env, cwd=cwd, timeout=timeout, creationflags=no_window_flags())
@@ -959,9 +1039,42 @@ class Config:
         self.geometry = data.get("geometry", "")
         self.splitters = data.get("splitters", {}) if isinstance(data.get("splitters"), dict) else {}
         self.right_page = data.get("right_page", 0)
+        self.relocated_from = ""     # set when the EasyCGTree directory differs from the one of the last start
         here = app_dir()
-        if (here / SCRIPTS["main"]).is_file() and (not self.home or not (Path(self.home) / SCRIPTS["main"]).is_file()):
+        saved = self.home
+        if (here / SCRIPTS["main"]).is_file():
+            # The GUI is in an EasyCGTree directory: always use this one (the GUI may have been moved or copied;
+            # the saved directory of an earlier start may still exist elsewhere).
             self.home = str(here)
+        elif not self.home_ok():
+            self.home = ""
+        if saved and self.home and not same_path(saved, self.home):
+            self.relocated_from = saved
+            self.rebase(saved, self.home)
+
+    def rebase(self, old, new):
+        """Settings that pointed into the old EasyCGTree directory (bin directory, programs) are moved to the
+        same place in the new one (or reset if it is not there); settings pointing elsewhere are kept if
+        they still exist."""
+        def moved(path, is_dir):
+            if not path:
+                return ""
+            try:
+                rel = Path(path).resolve().relative_to(Path(old).resolve())
+            except (ValueError, OSError):
+                rel = None
+            cand = Path(new) / rel if rel is not None else Path(path)
+            ok = cand.is_dir() if is_dir else cand.is_file()
+            return str(cand) if ok else ""
+        b = moved(self.bin, True)
+        self.bin = "" if b and same_path(b, Path(self.home) / "bin") else b
+        self.overrides = {k: v for k, v in ((k, moved(v, False)) for k, v in self.overrides.items()) if v}
+        # a program path that is now just the default one (in the bin directory) is not needed any more
+        self.overrides = {k: v for k, v in self.overrides.items()
+                          if not same_path(v, self.bin_dir() / (re.sub(r"\.exe$", "", k, flags=re.I) + EXE))}
+        if self.perl and not os.path.isfile(self.perl):
+            self.perl = ""
+        self.save()
 
     def save(self):
         data = {"home": self.home, "bin": self.bin, "perl": self.perl, "overrides": self.overrides,
@@ -1016,7 +1129,7 @@ class Config:
         return env
 
     def run_env(self):
-        env = dict(os.environ)
+        env = child_env()
         env.update(self.env_overrides())
         env["PYTHONIOENCODING"] = "utf-8"
         return env
@@ -1046,8 +1159,10 @@ def format_commands(cmds, config):
 # ======================================================================================================
 
 class Runner(QObject):
-    """Runs a list of commands one after the other in a background thread."""
-    output = Signal(str)
+    """Runs a list of commands one after the other in a background thread. The output is collected in a buffer
+    and taken by the GUI thread (take_output, called by a timer), so that a program printing many progress lines
+    can't flood the GUI with signals and make it unresponsive."""
+    output = Signal(str)          # not used for the program output (see take_output); kept for compatibility
     started_cmd = Signal(str)
     finished = Signal(int, bool)  # exit code, stopped by the user
 
@@ -1056,12 +1171,25 @@ class Runner(QObject):
         self.proc = None
         self.thread = None
         self._stop = False
+        self._buf = []
+        self._lock = threading.Lock()
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
 
+    def _put(self, text):
+        with self._lock:
+            self._buf.append(text)
+
+    def take_output(self):
+        with self._lock:
+            text = "".join(self._buf)
+            self._buf = []
+        return text
+
     def start(self, cmds, env, cwd):
         self._stop = False
+        self.take_output()
         self.thread = threading.Thread(target=self._work, args=(cmds, env, cwd), daemon=True)
         self.thread.start()
 
@@ -1070,7 +1198,7 @@ class Runner(QObject):
         for argv in cmds:
             if self._stop:
                 break
-            self.started_cmd.emit(" ".join(quote_arg(a) for a in argv))
+            self._put("\n$ %s\n" % " ".join(quote_arg(a) for a in argv))
             try:
                 kw = {}
                 if IS_WIN:
@@ -1078,20 +1206,20 @@ class Runner(QObject):
                 else:
                     kw["start_new_session"] = True
                 self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                             stdin=subprocess.DEVNULL, env=env, cwd=cwd, **kw)
+                                             stdin=subprocess.DEVNULL, env=child_env(env), cwd=cwd, **kw)
             except OSError as e:
-                self.output.emit("\nERROR: can't start '%s': %s\n" % (argv[0], e))
+                self._put("\nERROR: can't start '%s': %s\n" % (argv[0], e))
                 rc = 255
                 break
             dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while True:
-                chunk = self.proc.stdout.read1(4096) if hasattr(self.proc.stdout, "read1") else self.proc.stdout.read(1)
+                chunk = self.proc.stdout.read1(65536) if hasattr(self.proc.stdout, "read1") else self.proc.stdout.read(1)
                 if not chunk:
                     break
-                self.output.emit(dec.decode(chunk))
+                self._put(dec.decode(chunk))
             rest = dec.decode(b"", final=True)
             if rest:
-                self.output.emit(rest)
+                self._put(rest)
             rc = self.proc.wait()
             self.proc = None
             if rc != 0:
@@ -1325,28 +1453,28 @@ class LogView(QPlainTextEdit):
         c.insertText(text)
 
     def feed(self, text):
+        """Add program output. Carriage returns (progress lines) overwrite the current line like a terminal.
+        The whole chunk is worked out first and the document is changed only once, so that thousands of
+        progress updates cost (almost) nothing."""
+        if not text:
+            return
+        done, line, cr, blank = [], self._line, self._cr, self._blank
         for piece in re.split(r"(\r\n|\r|\n)", text):
             if piece in ("\n", "\r\n"):
                 # At most one empty line in a row (the scripts print many blank lines).
-                if self._line.strip() == "" and self._blank:
-                    self._line = ""
-                    self._cr = False
+                if line.strip() == "" and blank:
+                    line, cr = "", False
                     continue
-                self._blank = self._line.strip() == ""
-                c = self.textCursor()
-                c.movePosition(QTextCursor.MoveOperation.End)
-                c.insertText("\n")
-                self._line = ""
-                self._cr = False
+                blank = line.strip() == ""
+                done.append(line)
+                line, cr = "", False
             elif piece == "\r":
-                self._cr = True
+                cr = True
             elif piece:
-                if self._cr:
-                    self._line = piece
-                    self._cr = False
-                else:
-                    self._line += piece
-                self._set_last_line(self._line)
+                line = piece if cr else line + piece
+                cr = False
+        self._line, self._cr, self._blank = line, cr, blank
+        self._set_last_line("\n".join(done + [line]))
         sb = self.verticalScrollBar()
         sb.setValue(sb.maximum())
 
@@ -1409,6 +1537,7 @@ class Param:
         self.required = required
         self.multi = multi
         self.keep_free = 0          # strains: how many must stay unselected
+        self.special = None         # int: text shown for the minimum value (e.g. 'auto' for 0)
         self.file_filter = file_filter
         self.active = True
         self.label = None
@@ -1431,6 +1560,8 @@ class Param:
             self.field.setMinimumWidth(100)
             self.field.setRange(self.minimum if self.minimum is not None else 0, self.maximum if self.maximum is not None else 1000000)
             self.field.setValue(int(self.default))
+            if self.special:
+                i18n.add(self.field.setSpecialValueText, self.special)
             self.field.valueChanged.connect(self.tab.changed)
             self.widget = self.field
         elif k == "float":
@@ -1672,6 +1803,8 @@ class Param:
         return v == d
 
     def fmt(self, v):
+        if self.kind == "int" and self.special and v == self.minimum:
+            return "auto"
         if self.kind == "tasks":
             return "all" if list(v) == TASKS else ",".join(v)
         if self.kind == "float":
@@ -1889,7 +2022,7 @@ class TableDialog(QDialog):
             head = rows[0] + [""] * (n - len(rows[0]))
             lay.addWidget(table_widget(head, rows[1:]), 1)
         b = QPushButton(tr("open_system"))
-        b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.path)))
+        b.clicked.connect(lambda: open_url(QUrl.fromLocalFile(self.path)))
         lay.addWidget(b)
         self.resize(1000, 600)
 
@@ -2002,7 +2135,7 @@ def run_checks(config, tabs):
         m = re.search(r"\{.*\}", out, re.S)
         if rc != 0 or not m:
             add(script, "WARNING", "found, but '-options_json' is not supported (an older version?). "
-                "The GUI is made for the version 5.0 scripts.")
+                "The GUI is made for the version 5.1 scripts.")
             continue
         try:
             spec = json.loads(m.group(0))
@@ -2020,7 +2153,7 @@ def run_checks(config, tabs):
             for prm in t.params_for_script(key):
                 o = sopts.get(prm.flag)
                 if o is None or prm.default is None or o.get("default") is None or prm.kind == "bool" \
-                        or prm.flag == "thread" or getattr(prm, "autofilled", False):
+                        or prm.flag in ("thread", "jobs") or getattr(prm, "autofilled", False):
                     # the thread default depends on the CPU; autofilled defaults come from the previous run
                     continue
                 try:
@@ -2370,9 +2503,9 @@ class FileBrowser(QWidget):
         if act == a1:
             self.activated(idx)
         elif act == a2:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+            open_url(QUrl.fromLocalFile(p))
         elif act == a3:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(p if os.path.isdir(p) else os.path.dirname(p)))
+            open_url(QUrl.fromLocalFile(p if os.path.isdir(p) else os.path.dirname(p)))
         elif act == a4:
             QGuiApplication.clipboard().setText(p)
 
@@ -2389,7 +2522,7 @@ def open_file(p, parent):
                 return
         except OSError:
             pass
-    QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+    open_url(QUrl.fromLocalFile(p))
 
 
 def dir_key(d):
@@ -2766,6 +2899,11 @@ class BaseTab(QWidget):
         n = cpu_count()
         return mark(Param(self, "thread", "thread", "int", min(4, n), minimum=1, maximum=n, help=help or "h_thread"), *scripts)
 
+    def jobs_param(self, *scripts, help="h_jobs"):
+        prm = mark(Param(self, "jobs", "jobs", "int", 0, minimum=0, maximum=cpu_count(), help=help), *scripts)
+        prm.special = "jobs_auto"
+        return prm
+
     def outdir_param(self, *scripts, help="h_outdir"):
         return mark(Param(self, "outdir", "outdir", "dir", None, label="outdir", help=help), *scripts)
 
@@ -2802,6 +2940,12 @@ class BaseTab(QWidget):
     def changed(self, *args):
         if self._building:
             return
+        if "jobs" in self.params and "thread" in self.params:
+            # at most as many parallel jobs as threads
+            jf = self.p("jobs").field
+            jf.blockSignals(True)
+            jf.setMaximum(max(1, self.v("thread")))
+            jf.blockSignals(False)
         self.update_outdir_hint()
         self.update_state()
         self.win.config.full_cmd = self.rb_full.isChecked()
@@ -2967,11 +3111,11 @@ def pipeline_status(input_dir, outdir="", snp=False):
 class MainTab(BaseTab):
     name = "main"
     TASK_USES = {
-        "predict": {"seq", "keep_CDS_nucl"},
-        "hmmsearch": {"hmm", "evalue", "thread"},
+        "predict": {"seq", "keep_CDS_nucl", "thread", "jobs"},
+        "hmmsearch": {"hmm", "evalue", "thread", "jobs"},
         "refine": {"genome_cutoff", "gene_cutoff", "tree"},
-        "alignment": {"trim", "seq", "thread"},
-        "tree_infer": {"tree", "tree_app", "thread"},
+        "alignment": {"trim", "seq", "thread", "jobs"},
+        "tree_infer": {"tree", "tree_app", "thread", "jobs"},
     }
 
     def build(self):
@@ -3031,6 +3175,7 @@ class MainTab(BaseTab):
             mark(Param(self, "task", "task", "tasks", "all"), "main"),
             self.notice,
             self.thread_param("main", "prevalence"),
+            self.jobs_param("main", "prevalence"),
         ])
         self.add_group("g_predict", [
             mark(Param(self, "seq", "seq", "choice", "prot", choices=[("prot", "seq_prot"), ("nucl", "seq_nucl")]), "main"),
@@ -3069,10 +3214,10 @@ class MainTab(BaseTab):
         uses = set()
         for t in tasks:
             uses |= self.TASK_USES[t]
-        for key in ("seq", "keep_CDS_nucl", "hmm", "evalue", "genome_cutoff", "gene_cutoff", "trim", "tree", "tree_app", "thread"):
+        for key in ("seq", "keep_CDS_nucl", "hmm", "evalue", "genome_cutoff", "gene_cutoff", "trim", "tree", "tree_app", "thread", "jobs"):
             on = key in uses
             if prev_only:
-                on = key in ("hmm", "evalue", "genome_cutoff", "gene_cutoff", "thread")
+                on = key in ("hmm", "evalue", "genome_cutoff", "gene_cutoff", "thread", "jobs")
             self.p(key).set_active(on)
         self.p("task").set_active(not prev_only)
         if not prev_only and self.v("seq") == "nucl":
@@ -3145,6 +3290,7 @@ class MainTab(BaseTab):
         th = self.p("thread")
         if full or not th.is_default(th.value()):
             argv += ["-thread", str(th.value())]
+        argv += self.p("jobs").args(full)
         if self.v("prev_force"):
             argv.append("-force")
         return argv
@@ -3152,7 +3298,7 @@ class MainTab(BaseTab):
     def commands(self, full):
         if self.rb_prev.isChecked():
             return [self.prevalence_cmd(full)]
-        keys = ("seq", "keep_CDS_nucl", "hmm", "evalue", "genome_cutoff", "gene_cutoff", "trim", "tree", "tree_app", "thread")
+        keys = ("seq", "keep_CDS_nucl", "hmm", "evalue", "genome_cutoff", "gene_cutoff", "trim", "tree", "tree_app", "thread", "jobs")
         base = [str(self.win.config.script("main"))] + self.p("input").args(full) + self.outdir_args(full)
         tasks = self.tasks()
         if tasks == TASKS or not tasks:
@@ -3234,6 +3380,7 @@ class SnpTab(BaseTab):
             mark(Param(self, "input", "input", "dir", required=True, help="h_snp_input"), "snp", "specific", "prevalence"),
             self.outdir_param("snp", "specific", "prevalence"),
             self.thread_param("snp", "specific", "prevalence"),
+            self.jobs_param("snp", "specific", "prevalence", help="h_jobs_snp"),
         ])
         self.ecg_source = QLabel()
         self.ecg_source.setStyleSheet("color: #2a6f2a")
@@ -3476,19 +3623,19 @@ class SnpTab(BaseTab):
                 argv += self.p("tree_app").args(full) + self.p("asc").args(full)
             else:
                 argv.append("-no_tree")
-            for k in ("hmm", "evalue", "genome_cutoff", "gene_cutoff", "trim", "thread"):
+            for k in ("hmm", "evalue", "genome_cutoff", "gene_cutoff", "trim", "thread", "jobs"):
                 argv += self.p(k).args(full)
             cmds.append(argv)
         if s3:
             argv = [str(cfg.script("specific"))] + self.p("input").args(full) + self.outdir_args(full)
             # with another tree, '-tree_app' (which SNP tree) does not matter
-            for k in (("mode", "outgroup", "other_tree", "hmm", "thread") if self._auto else
-                      ("tree_app", "mode", "outgroup", "other_tree", "hmm", "thread")):
+            for k in (("mode", "outgroup", "other_tree", "hmm", "thread", "jobs") if self._auto else
+                      ("tree_app", "mode", "outgroup", "other_tree", "hmm", "thread", "jobs")):
                 argv += self.p(k).args(full)
             cmds.append(argv)
         if self.v("prev_after"):
             argv = [str(cfg.script("prevalence"))] + self.p("input").args(full) + self.outdir_args(full)
-            for k in ("hmm", "thread"):
+            for k in ("hmm", "thread", "jobs"):
                 argv += self.p(k).args(full)
             cmds.append(argv)
         return cmds
@@ -3510,6 +3657,7 @@ class HmmTab(BaseTab):
             mark(Param(self, "gc", "gc", "dir", required=True), "hmm"),
             self.outdir_param("hmm", help="h_hmm_outdir"),
             self.thread_param("hmm", help="h_thread_hmm"),
+            self.jobs_param("hmm", help="h_jobs_hmm"),
         ])
         self.add_group("g_hmm_aln", [
             mark(Param(self, "aln", "aln", "bool", False, label="hmm_aln", help="h_hmm_aln"), "hmm"),
@@ -3569,7 +3717,7 @@ class HmmTab(BaseTab):
         argv = [str(self.win.config.script("hmm"))] + self.p("gc").args(full) + self.outdir_args(full)
         if self.v("gc") and self.db_name():
             argv += ["-name", self.db_name()]      # always given, so the database name is visible
-        for k in ("aln", "super5", "force", "thread"):
+        for k in ("aln", "super5", "force", "thread", "jobs"):
             argv += self.p(k).args(full)
         return [argv]
 
@@ -3606,9 +3754,10 @@ class MainWindow(QMainWindow):
         LANG["code"] = self.config.language if self.config.language in ("en", "zh") else "en"
         self.i18n = I18n()
         self.runner = Runner()
-        self.runner.output.connect(self.on_output)
-        self.runner.started_cmd.connect(self.on_started)
         self.runner.finished.connect(self.on_finished)
+        self.out_timer = QTimer(self)          # shows the output of the running script
+        self.out_timer.setInterval(150)
+        self.out_timer.timeout.connect(self.pull_output)
         self.job_tab = None
         self._hs_version = None
         self.i18n.add(self.setWindowTitle, "app_title")
@@ -3634,6 +3783,10 @@ class MainWindow(QMainWindow):
                 pass
         self.statusBar()
         self.update_statusbar()
+        if self.config.relocated_from:
+            QTimer.singleShot(500, lambda: self.statusBar().showMessage(
+                tr("msg_relocated", new=self.config.home, old=self.config.relocated_from)))
+            QTimer.singleShot(15500, self.update_statusbar)
         if not self.config.home_ok():
             QTimer.singleShot(300, lambda: QMessageBox.warning(self, tr("warning"), tr("msg_no_home")))
 
@@ -3677,7 +3830,7 @@ class MainWindow(QMainWindow):
         self.i18n.add(m_hmm.setTitle, "menu_hmm_online")
         for site, url in REPO_HMM.items():
             act = m_hmm.addAction(site)
-            act.triggered.connect(lambda checked=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+            act.triggered.connect(lambda checked=False, u=url: open_url(QUrl(u)))
         a = m_hmm.addAction("")
         self.i18n.add(a.setText, "menu_hmm_folder")
         a.triggered.connect(lambda: open_file(str(self.config.hmm_dir()), self))
@@ -3758,20 +3911,20 @@ class MainWindow(QMainWindow):
         tab.set_run_state("st_running", "running")
         tab.log.feed("\n" if tab.log.toPlainText() else "")
         self.runner.start([[perl] + argv for argv in cmds], self.config.run_env(), tab.job_cwd())
+        self.out_timer.start()
 
     def stop(self):
         if self.runner.running():
             self.runner.stop()
 
-    def on_started(self, cmd):
-        if self.job_tab:
-            self.job_tab.log.feed("\n$ %s\n" % cmd)
-
-    def on_output(self, text):
-        if self.job_tab:
+    def pull_output(self):
+        text = self.runner.take_output()
+        if text and self.job_tab:
             self.job_tab.log.feed(text)
 
     def on_finished(self, rc, stopped):
+        self.out_timer.stop()
+        self.pull_output()
         tab = self.job_tab
         for t in self.tabs_list:
             t.run_btn.setEnabled(True)
@@ -3781,6 +3934,8 @@ class MainWindow(QMainWindow):
                              (("st_finished", "ok", {}) if rc == 0 else ("st_failed", "failed", {"rc": rc})))
             tab.set_run_state(key, kind, **kw)
             tab.log.feed("\n[%s]\n" % tr(key, **kw))
+            if not stopped and not IS_WIN and rc < 0 and -rc in (signal.SIGKILL, signal.SIGTERM):
+                tab.log.feed("[%s]\n" % tr("st_killed", sig=-rc))
         for t in self.tabs_list:
             t.reload_hmm_lists()
             t.refresh_status()
@@ -3814,7 +3969,7 @@ class MainWindow(QMainWindow):
         a = ABOUT
         text = ("<h3>%s %s</h3><p>%s</p><p>%s</p><p><b>%s</b></p><p>%s</p><p><a href='%s'>%s</a><br>"
                 "GitHub: <a href='%s'>%s</a><br>Gitee: <a href='%s'>%s</a></p>%s"
-                % (a["title"], GUI_VERSION, tr("about_text", v="5.0"), a["authors"], "Citation", a["citation"],
+                % (a["title"], GUI_VERSION, tr("about_text", v="5.1"), a["authors"], "Citation", a["citation"],
                    a["doi"], a["doi"], a["url"], a["url"], a["url2"], a["url2"],
                    ("<p>%s</p>" % a["contact"]) if a["contact"] else ""))
         QMessageBox.about(self, tr("dlg_about"), text)
@@ -4451,7 +4606,35 @@ def apply_theme(app):
         pass
 
 
+def crash_log_path():
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache") if (IS_WIN or not IS_MAC) else Path.home() / "Library" / "Logs"
+    return base / "EasyCGTree_GUI" / "crash.log"
+
+
+def setup_crash_log():
+    """Python errors and fatal crashes (e.g. a segmentation fault in Qt) are written to a log file, because a
+    program started by double-click has no terminal in which they could be seen."""
+    try:
+        f = crash_log_path()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(f, "a", encoding="utf-8", buffering=1)
+        fh.write("\n=== EasyCGTree_GUI %s started %s (pid %d) ===\n" % (GUI_VERSION, time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid()))
+        faulthandler.enable(file=fh, all_threads=True)
+        old = sys.excepthook
+
+        def hook(t, v, tb):
+            fh.write("".join(traceback.format_exception(t, v, tb)))
+            if old:
+                old(t, v, tb)
+        sys.excepthook = hook
+        threading.excepthook = lambda a: hook(a.exc_type, a.exc_value, a.exc_traceback)
+        return fh
+    except OSError:
+        return None
+
+
 def main():
+    _crash_fh = setup_crash_log()
     app = QApplication(sys.argv)
     app.setApplicationName("EasyCGTree_GUI")
     apply_theme(app)

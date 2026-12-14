@@ -1,0 +1,128 @@
+EasyCGTree 5.1 - changes compared with version 5.0
+===================================================
+
+Version 5.1 (2026-12-14) makes the main pipeline faster on computers with several CPU cores and keeps a run
+going when single genomes or genes fail. (中文说明见后半部分。)
+
+
+1. New features
+---------------
+- Parallel runs (EasyCGTree.pl): the steps that process many independent files run several programs at the same
+  time: CDS prediction (Prodigal, one job per genome), HMM search (one job per proteome), alignment (MUSCLE) and
+  trimming (trimAl) (one job per gene), and gene trees with '-tree st' or '-tree cs' (one job per gene). The
+  threads ('-thread') are shared equally among the jobs.
+- New option '-jobs <Int or 'auto'>' [default: auto]:
+    auto: CDS prediction one job per thread (Prodigal uses one thread and little memory); the other steps half as
+          many jobs as threads (rounded down, at least 1), but not more than the memory available when the run
+          starts divided by 2 GB, so that each job has at least 2 GB.
+    a number from 1 to '-thread': used for all these steps (with a warning if it may need more memory than is
+          available). Other values are replaced by 'auto' (with a warning).
+  The numbers used are shown at the start of the log file. The available memory is read from /proc/meminfo and
+  the cgroup limit (Linux; also Docker and Slurm), vm_stat (macOS), or wmic/PowerShell (Windows).
+- Failed jobs no longer stop the run: a genome or gene whose job fails (e.g. a genome too short for Prodigal) is
+  skipped; the reason (with the last messages of the program) is written to the log file in the corresponding
+  step, and a warning at the end of the log file and on the screen lists all skipped jobs. The run stops at a
+  step if more than 20% of its jobs fail.
+- Jobs that run out of memory (killed by the system, or an 'out of memory' message of the program) are run again
+  after the other jobs of the step, first with half as many jobs at the same time, then one at a time.
+- BuildHMM.pl: gene families are aligned (MUSCLE) and built (hmmbuild) in parallel; new option '-jobs' (auto: MUSCLE
+  as above, hmmbuild one job per thread). Failed families are skipped with a warning and marked in the summary
+  table; the run stops if more than 20% fail. The HMM database contains the families that were built.
+- EasyCGTree_SNP.pl, EasyCGTree_SpecificSNP.pl and Gene_Prevelence.pl: new option '-jobs', passed on (with '-thread')
+  to the EasyCGTree tasks that they run; EasyCGTree_SNP.pl also reads the column maps of the gene alignments (trimAl) in parallel.
+- EasyCGTree_GUI 1.1 (was 1.0): new option 'Parallel jobs' (auto, or a number up to the number of threads) in the tabs Main
+  pipeline, SNP analysis and HMM building.
+
+
+2. Changes in behaviour
+-----------------------
+- '-thread' is the total number of threads of all parallel jobs (before: of the one program running).
+- Genome_SeqType.txt marks genomes whose CDS prediction failed with 'FAILED'; trimAl_Details.txt marks genes
+  whose trimming failed with 'failed'. EasyCGTree_record.txt records the failed genomes ('predict_failed',
+  'hmmsearch_failed'), and '-task refine' reminds of them.
+- The screen output of the programs (MUSCLE, FastTree, IQ-TREE ...) goes to a log file per job, which is kept
+  only if the job fails (e.g. '<genome>.prodigal.log' in TEM0_CDS, '<gene>.muscle.log' in TEM5_Alignment).
+- If the pipeline stops with an error, the running jobs are stopped as well.
+
+
+3. Fixes (EasyCGTree_GUI 1.1)
+-----------------------------
+- Linux (program made with PyInstaller): the programs started by the GUI (perl, prodigal, hmmsearch, MUSCLE,
+  IQ-TREE ... and the file manager or editor opened from the file view) inherited LD_LIBRARY_PATH of the GUI and
+  loaded the libraries bundled with it (libstdc++, libz, libglib ...) instead of their own. The original
+  environment is now restored for them.
+- Programs printing many progress lines made the GUI unresponsive for seconds (so that the desktop could offer to
+  end it). The output is now collected and shown a few times per second.
+- When a run is ended by the system (e.g. for lack of memory), the GUI says so.
+- A GUI that was moved or copied to another EasyCGTree directory kept using the directory of its earlier start
+  (scripts, 'bin' and 'HMM') as long as that directory still existed. The GUI now always uses the EasyCGTree
+  directory that it is in; saved paths of the bin directory and programs inside the old directory are moved to
+  the new one, and a note in the status bar says so.
+- Python errors and crashes are written to a log file: ~/.cache/EasyCGTree_GUI/crash.log (Linux),
+  ~/Library/Logs/EasyCGTree_GUI/crash.log (macOS), %LOCALAPPDATA%\EasyCGTree_GUI\crash.log (Windows).
+
+
+4. Compatibility
+----------------
+- All options of 5.0 work as before; working directories made by 5.0 can be used by the later tasks.
+- '-jobs 1' runs the programs one after the other, as in 5.0 (but failed jobs are still skipped).
+- '-options_json' of all five scripts lists the new option '-jobs'; EasyCGTree_GUI's 'Check installation' expects the 5.1 scripts.
+
+
+======================================================================================================
+
+EasyCGTree 5.1 与 5.0 版相比的变化
+=================================
+
+5.1 版（2026-12-14）在多核计算机上运行更快，并且在个别基因组或基因出错时继续运行。
+
+
+1. 新增功能
+-----------
+- 并行运行（EasyCGTree.pl）：处理大量独立文件的步骤同时运行多个程序：CDS 预测（Prodigal，每个基因组一个任务）、HMM 检索
+  （每个蛋白组一个任务）、比对（MUSCLE）和修剪（trimAl）（每个基因一个任务），以及 '-tree st' 或 '-tree cs' 的基因树构建
+  （每个基因一个任务）。线程（'-thread'）在各任务间平均分配。
+- 新参数 '-jobs <Int 或 'auto'>' [默认：auto]：
+    auto：CDS 预测每个线程一个任务（Prodigal 为单线程，占用内存很少）；其他步骤的任务数为线程数的一半（向下取整，至少为 1），
+          但不超过运行开始时的可用内存除以 2 GB，以保证每个任务至少有 2 GB 内存。
+    1 到 '-thread' 之间的数值：所有这些步骤都使用该值（可能超出可用内存时给出警告）。其他取值按 'auto' 处理（并给出警告）。
+  实际使用的任务数显示在日志文件开头。可用内存的读取方式：/proc/meminfo 及 cgroup 限制（Linux，包括 Docker 和 Slurm）、
+  vm_stat（macOS）、wmic 或 PowerShell（Windows）。
+- 个别任务出错不再中止运行：任务出错的基因组或基因（如基因组过短，Prodigal 无法预测）被跳过；出错原因（含程序输出的最后几行）
+  写入日志文件的相应步骤，日志末尾和屏幕上还会给出警告并列出所有被跳过的任务。同一步骤中超过 20% 的任务出错时在该步骤停止。
+- 因内存不足而失败的任务（被系统终止，或程序报告内存不足）在该步骤其他任务完成后重新运行，并行任务数先减半，再改为逐个运行。
+- BuildHMM.pl：并行比对（MUSCLE）和构建（hmmbuild）各基因家族；新参数 '-jobs'（auto：MUSCLE 同上，hmmbuild 每个线程一个任务）。
+  出错的家族被跳过并给出警告，并在汇总表中标明；超过 20% 出错时停止运行。HMM 数据库只包含构建成功的家族。
+- EasyCGTree_SNP.pl、EasyCGTree_SpecificSNP.pl 和 Gene_Prevelence.pl：新参数 '-jobs'，与 '-thread' 一起传给它们所运行的 EasyCGTree 任务；
+  EasyCGTree_SNP.pl 还会并行读取各基因比对的列对应关系（trimAl）。
+- EasyCGTree_GUI 1.1（原为 1.0）：在“主流程”“SNP分析”和“HMM构建”页中新增“并行任务数”选项（自动，或不超过线程数的数值）。
+
+
+2. 行为变化
+-----------
+- '-thread' 为所有并行任务的线程总数（以前为当前运行的单个程序的线程数）。
+- Genome_SeqType.txt 中 CDS 预测失败的基因组标为 'FAILED'；trimAl_Details.txt 中修剪失败的基因标为 'failed'。
+  EasyCGTree_record.txt 记录失败的基因组（'predict_failed'、'hmmsearch_failed'），'-task refine' 会给出提示。
+- 各程序（MUSCLE、FastTree、IQ-TREE 等）的屏幕输出写入每个任务自己的日志文件，只在任务出错时保留
+  （如 TEM0_CDS 中的 '<基因组>.prodigal.log'、TEM5_Alignment 中的 '<基因>.muscle.log'）。
+- 流程因错误停止时，正在运行的任务也会被一并终止。
+
+
+3. 问题修复（EasyCGTree_GUI 1.1）
+---------------------------------
+- Linux（用 PyInstaller 打包的程序）：图形界面启动的程序（perl、prodigal、hmmsearch、MUSCLE、IQ-TREE 等，以及从文件浏览中
+  打开的文件管理器或编辑器）继承了图形界面的 LD_LIBRARY_PATH，会加载图形界面自带的库（libstdc++、libz、libglib 等）而不是
+  系统自身的库。现在会为这些程序恢复原来的环境变量。
+- 程序输出大量进度信息时，图形界面会卡顿数秒（桌面系统可能因此提示结束程序）。现在输出先汇集，每秒刷新几次。
+- 运行被系统终止（如内存不足）时，图形界面会给出提示。
+- 图形界面被移动或复制到另一个 EasyCGTree 目录后，只要之前的目录还存在，就仍会使用之前启动时的目录（脚本、'bin' 和 'HMM'）。
+  现在图形界面总是使用它所在的 EasyCGTree 目录；之前保存的、位于旧目录中的 bin 目录和程序路径会相应改到新目录，并在状态栏中给出提示。
+- Python 错误和程序崩溃信息写入日志文件：~/.cache/EasyCGTree_GUI/crash.log（Linux）、
+  ~/Library/Logs/EasyCGTree_GUI/crash.log（macOS）、%LOCALAPPDATA%\EasyCGTree_GUI\crash.log（Windows）。
+
+
+4. 兼容性
+---------
+- 5.0 版的所有参数用法不变；5.0 版生成的工作目录仍可用于后续任务。
+- '-jobs 1' 与 5.0 版一样依次运行各程序（但出错的任务仍会被跳过）。
+- 五个脚本的 '-options_json' 中都包含新参数 '-jobs'；EasyCGTree_GUI 的“检查安装”要求使用 5.1 版脚本。
