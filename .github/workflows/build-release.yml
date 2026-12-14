@@ -1,4 +1,4 @@
-# Builds the four program packages of EasyCGTree 5.0 on GitHub's machines:
+# Builds the four program packages of EasyCGTree 5.1 on GitHub's machines:
 #   EasyCGTree5-Linux-x64.tar.gz, EasyCGTree5-Windows-x64.zip, EasyCGTree5-macOS-arm64.zip, EasyCGTree5-macOS-x64.zip
 # Each package contains the scripts, EasyCGTree_GUI (built here with PyInstaller), the third-party programs
 # ('bin'), the folder 'HMM' with its README only, the manuals (doc/*.pdf), README.md and LICENSE.
@@ -30,7 +30,7 @@ jobs:
             pkg: EasyCGTree5-Windows-x64
             bin: windows-x64
             args: --onefile --icon build/icon.ico
-          - os: macos-14
+          - os: macos-15
             pkg: EasyCGTree5-macOS-arm64
             bin: macos
             args: --icon build/icon.icns
@@ -45,8 +45,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -61,8 +61,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download bin-programs --repo "${{ github.repository }}" -p "bin-${{ matrix.bin }}.zip"
-          mkdir binx && unzip -q "bin-${{ matrix.bin }}.zip" -d binx
+          A="bin-${{ matrix.bin }}.zip"
+          # The release 'bin-programs' must have the asset $A (uploaded under Releases -> bin-programs -> Edit).
+          if ! gh release view bin-programs --repo "${{ github.repository }}" --json assets -q '.assets[].name' | grep -qx "$A"; then
+            echo "::error::The release 'bin-programs' of ${{ github.repository }} has no asset '$A'. Assets found:"
+            gh release view bin-programs --repo "${{ github.repository }}" --json assets -q '.assets[].name' || true
+            echo "Please attach '$A' (the programs at the top level of the zip) to the release 'bin-programs' and run the workflow again."
+            exit 1
+          fi
+          gh release download bin-programs --repo "${{ github.repository }}" -p "$A"
+          mkdir binx && unzip -q "$A" -d binx
 
       - name: Third-party programs (macOS, built from source)
         if: runner.os == 'macOS'
@@ -73,7 +81,7 @@ jobs:
           P="${{ matrix.pkg }}"
           mkdir -p "$P/bin" "$P/HMM" "$P/doc"
           cp EasyCGTree.pl EasyCGTree_SNP.pl EasyCGTree_SpecificSNP.pl BuildHMM.pl Gene_Prevelence.pl \
-             README.md LICENSE "$P/"
+             README.md LICENSE CHANGES.txt "$P/"
           cp HMM/README.txt "$P/HMM/"
           cp doc/*.pdf "$P/doc/"
           cp -R binx/. "$P/bin/"
@@ -93,7 +101,7 @@ jobs:
           esac
           ls -la "$P" "$P/bin"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.pkg }}
           path: ${{ env.OUT }}
