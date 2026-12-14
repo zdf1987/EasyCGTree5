@@ -1,4 +1,4 @@
-EasyCGTree_GUI 1.0 - graphical interface for EasyCGTree 5.0
+EasyCGTree_GUI 1.1 - graphical interface for EasyCGTree 5.1
 ===========================================================
 
 The program packages (Releases page) contain EasyCGTree_GUI as a ready-to-use program. This file describes
