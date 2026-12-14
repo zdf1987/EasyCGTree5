@@ -70,7 +70,8 @@ jobs:
             exit 1
           fi
           gh release download bin-programs --repo "${{ github.repository }}" -p "$A"
-          mkdir binx && unzip -q "$A" -d binx
+          # unzip is not available on all runners (e.g. Windows); Python is (set up above).
+          python -m zipfile -e "$A" binx
 
       - name: Third-party programs (macOS, built from source)
         if: runner.os == 'macOS'
