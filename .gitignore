@@ -1,6 +1,0 @@
-__pycache__/
-*.pyc
-build/.venv/
-build/dist/
-build/build/
-*.spec
