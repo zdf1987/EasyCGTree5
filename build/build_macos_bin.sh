@@ -1,9 +1,10 @@
 #!/bin/bash
 # Build the third-party programs of EasyCGTree ('bin' folder) for macOS.
-# Run on a Mac with the Xcode command line tools (xcode-select --install) and Homebrew (https://brew.sh).
+# Run on a Mac with the Xcode command line tools (xcode-select --install) and cmake (preinstalled on GitHub runners;
+# otherwise 'pip3 install cmake' or https://cmake.org). Homebrew is not needed.
 # An Apple silicon Mac (M1, M2 ...) builds programs for Apple silicon, an Intel Mac for Intel.
 #   bash build_macos_bin.sh [output folder]        (default: ./bin-macos-<arch>)
-# The programs are linked only against macOS system libraries, so they run on Macs without Homebrew.
+# The programs are linked only against macOS system libraries, so they run on any Mac (macOS 11 or later).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ARCH="$(uname -m)"                                   # arm64 or x86_64
@@ -13,8 +14,28 @@ W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 export MACOSX_DEPLOYMENT_TARGET=11.0
 J="$(sysctl -n hw.ncpu)"
 
-brew list libomp >/dev/null 2>&1 || brew install libomp
-OMP="$(brew --prefix libomp)"
+# Static OpenMP library (libomp.a) for MUSCLE and FastTree, built from the LLVM source.
+# Homebrew is not used: it no longer supports Intel Macs (no bottles; it builds libomp and cmake from source).
+LLVM_V=19.1.7
+OMP="$W/omp"
+if ! command -v cmake >/dev/null 2>&1; then
+  python3 -m pip install --user cmake >/dev/null && export PATH="$(python3 -m site --user-base)/bin:$PATH"
+fi
+echo "== OpenMP runtime (LLVM $LLVM_V, static)"
+( cd "$W"
+  for f in openmp cmake; do
+    curl -fsSL -o $f.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_V/$f-$LLVM_V.src.tar.xz"
+    tar xf $f.tar.xz
+  done
+  mv cmake-$LLVM_V.src cmake             # openmp's CMake files look for ../cmake
+  cmake -S openmp-$LLVM_V.src -B omp-build -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+    -DLIBOMP_ENABLE_SHARED=OFF -DLIBOMP_OMPT_SUPPORT=OFF \
+    -DOPENMP_ENABLE_LIBOMPTARGET=OFF -DOPENMP_ENABLE_OMPT_TOOLS=OFF \
+    -DCMAKE_INSTALL_PREFIX="$OMP" >/dev/null
+  cmake --build omp-build -j "$J" >/dev/null
+  cmake --install omp-build >/dev/null )
 if [ ! -f "$OMP/lib/libomp.a" ]; then
   echo "ERROR: $OMP/lib/libomp.a not found (a static OpenMP library is needed for MUSCLE and FastTree)." >&2; exit 1
 fi
